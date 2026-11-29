@@ -19,8 +19,8 @@ use muxtastic_core::meshcore::MeshCoreKeys;
 use muxtastic_core::nexus::NexusDiagnostics;
 use muxtastic_core::raw_tunnel::{
     meshcore_payload_name, meshcore_route_name, parse_chunk, parse_meshcore_frame,
-    parse_reticulum_frame, reticulum_context_name, reticulum_packet_type_name, MeshCoreInfo,
-    RawTunnelFrame, RawTunnelKind,
+    parse_reticulum_frame, reticulum_context_name, reticulum_packet_type_name, LastHop,
+    MeshCoreInfo, RawTunnelFrame, RawTunnelKind,
 };
 use muxtastic_core::util::hex;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -82,8 +82,29 @@ const MESHCORE_CHAT_SCAN: i64 = 5_000;
 const MESHCORE_TWIN_SECS: i64 = 120;
 /// Newest frames of one raw feed parsed for the per-feed statistics.
 const JRAW_STATS_SCAN: i64 = 50_000;
+/// Seconds a computed `/api/stats` result is served again.
+const STATS_CACHE_SECS: u64 = 10;
+/// Stats that take less than this to compute are not cached.
+const STATS_CACHE_MIN_MS: u128 = 200;
 /// Newest raw frames examined when a filter needs the parsed frame.
 const RAW_FILTER_SCAN: i64 = 50_000;
+// The `(from_num, packet_id)` unique indexes on `packets` and `messages` are
+// partial (`WHERE packet_id > 0`). SQLite only uses a partial index when the
+// query itself says `packet_id > 0`, so every lookup or join on that pair
+// repeats the condition; without it the planner walks all packets of the
+// sender, or the whole `messages` table, per row.
+
+/// Copies of one MeshCore packet listed with it (a flood is rarely heard
+/// more than ten times).
+const MAX_PACKET_COPIES: i64 = 64;
+/// Newest MeshCore TRACE and CONTROL frames read for the traces view.
+const MESHCORE_TRACE_SCAN: i64 = 5_000;
+/// Newest frames of one gateway read for its last-hop statistics.
+const MESHCORE_RELAY_SCAN: i64 = 20_000;
+/// Samples per last hop kept for the signal timelines.
+const MESHCORE_RELAY_SAMPLES: usize = 150;
+/// Last hops, busiest first, that get a signal timeline.
+const MESHCORE_RELAY_TIMELINES: usize = 20;
 
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
@@ -95,6 +116,8 @@ pub struct Database {
     meshcore: MeshCoreKeys,
     dropped_frames: AtomicU64,
     dropped_raw_frames: AtomicU64,
+    /// Last `/api/stats` result and when it was computed.
+    stats_cache: Mutex<Option<(std::time::Instant, Stats)>>,
 }
 
 impl Database {
@@ -133,6 +156,10 @@ impl Database {
             .with_context(|| format!("failed to open SQLite database {path}"))?;
         init_schema(&connection)?;
         connection.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
+        // Index statistics let the planner pick the right index. Without
+        // them (`sqlite_stat1` absent) it guesses. Runs before the readers
+        // open so they start with the statistics.
+        optimize(&connection, true);
 
         let mut readers = Vec::new();
         if path != ":memory:" {
@@ -159,6 +186,7 @@ impl Database {
                 meshcore,
                 dropped_frames: AtomicU64::new(0),
                 dropped_raw_frames: AtomicU64::new(0),
+                stats_cache: Mutex::new(None),
             }),
             rx,
         ))
@@ -249,9 +277,32 @@ impl Database {
         Ok(())
     }
 
+    /// Mesh-wide statistics. They scan the whole packet history, so on a large
+    /// database (computing took at least [`STATS_CACHE_MIN_MS`]) a result is
+    /// reused for [`STATS_CACHE_SECS`]: the UI polls every few seconds. Small
+    /// databases are always answered fresh.
     pub fn query_stats(&self) -> Result<Stats> {
+        {
+            let cache = self.stats_cache.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some((at, stats)) = cache.as_ref() {
+                if at.elapsed().as_secs() < STATS_CACHE_SECS {
+                    return Ok(stats.clone());
+                }
+            }
+        }
+        let started = std::time::Instant::now();
         let connection = self.reader();
-        stats(&connection)
+        let fresh = stats(&connection)?;
+        let slow = started.elapsed().as_millis() >= STATS_CACHE_MIN_MS;
+        *self.stats_cache.lock().unwrap_or_else(|error| error.into_inner()) =
+            slow.then(|| (std::time::Instant::now(), fresh.clone()));
+        Ok(fresh)
+    }
+
+    /// Senders on one channel of the Channels tab, busiest first.
+    pub fn query_channel_nodes(&self, key: &str) -> Result<Vec<ChannelNodeCount>> {
+        let connection = self.reader();
+        channel_nodes(&connection, key)
     }
 
     /// Text messages, newest first. Meshtastic messages come from the
@@ -262,9 +313,28 @@ impl Database {
     /// same `JC:` name. A decrypted message with such a twin (same channel and
     /// text, received within [`MESHCORE_TWIN_SECS`]) is not listed again.
     pub fn query_messages(&self, channel: Option<&str>, limit: usize) -> Result<Vec<Message>> {
+        self.query_messages_on(channel, None, limit)
+    }
+
+    /// [`Self::query_messages`] limited to one network: `meshtastic` lists
+    /// the Meshtastic messages (bridged `JC:` copies included), `meshcore`
+    /// only what was decrypted from MeshCore frames.
+    pub fn query_messages_on(
+        &self,
+        channel: Option<&str>,
+        network: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
         let connection = self.reader();
+        let network = network.filter(|name| !name.is_empty());
+        if network == Some("meshcore") {
+            let mut out = meshcore_messages(&connection, &self.meshcore, channel)?;
+            out.sort_by_key(|message| std::cmp::Reverse(message.received_at));
+            out.truncate(limit.clamp(1, 1000));
+            return Ok(out);
+        }
         let mut out = messages(&connection, channel, limit)?;
-        if channel.is_none_or(|name| name.starts_with(MESHCORE_CHANNEL_PREFIX)) {
+        if network.is_none() && channel.is_none_or(|name| name.starts_with(MESHCORE_CHANNEL_PREFIX)) {
             // (channel, text) -> indexes of the bridged Meshtastic messages.
             let mut bridged: HashMap<(String, String), Vec<usize>> = HashMap::new();
             for (index, message) in out.iter().enumerate() {
@@ -285,11 +355,16 @@ impl Database {
                         })
                     });
                 match twin {
-                    // The bridged copy stays; it gains the paths the MeshCore
-                    // frames took, which the bridge does not carry.
-                    Some(index) => out[index]
-                        .meshcore_receptions
-                        .append(&mut message.meshcore_receptions),
+                    // The bridged copy stays; it gains the paths and region
+                    // of the MeshCore frames, which the bridge does not carry.
+                    Some(index) => {
+                        let bridged = &mut out[index];
+                        bridged
+                            .meshcore_receptions
+                            .append(&mut message.meshcore_receptions);
+                        bridged.region_code = bridged.region_code.or(message.region_code);
+                        bridged.region = bridged.region.take().or(message.region);
+                    }
                     None => out.push(message),
                 }
             }
@@ -397,6 +472,13 @@ impl Database {
         jraw_nodes(&connection, kind, limit)
     }
 
+    /// Refresh the query planner's index statistics for tables that changed
+    /// a lot since the last run. Cheap; meant to run every hour or so.
+    pub fn refresh_statistics(&self) {
+        let connection = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        optimize(&connection, false);
+    }
+
     /// Delete packet-derived history older than `days`; nodes/channels are kept.
     ///
     /// Rows go in small transactions so the writer and the HTTP queries are
@@ -445,6 +527,31 @@ impl Database {
             }
         }
         Ok(removed)
+    }
+
+    /// MeshCore TRACE packets and node discovery rounds, newest first.
+    pub fn query_meshcore_traces(&self, limit: usize) -> Result<Vec<MeshCoreTraceEntry>> {
+        let connection = self.reader();
+        meshcore_traces(&connection, limit)
+    }
+
+    /// Gateways (`!xxxxxxxx`) that have stored MeshCore frames.
+    pub fn query_meshcore_gateways(&self) -> Result<Vec<String>> {
+        let connection = self.reader();
+        let mut statement = connection
+            .prepare_cached("SELECT DISTINCT gateway FROM raw_frames WHERE kind = 1 ORDER BY 1")?;
+        let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(format!("!{:08x}", row? as u32));
+        }
+        Ok(out)
+    }
+
+    /// Who one gateway hears MeshCore frames from: the last hop of each copy.
+    pub fn query_meshcore_relays(&self, gateway: i64, limit: usize) -> Result<MeshCoreRelayStats> {
+        let connection = self.reader();
+        meshcore_relays(&connection, gateway, limit)
     }
 
     pub fn query_traceroutes(&self, limit: usize) -> Result<Vec<Traceroute>> {
@@ -1120,7 +1227,72 @@ PRAGMA user_version = 12;
     if version < 16 {
         migrate_v16(connection)?;
     }
+
+    // Version 17 identifies MeshCore packets so the copies of one flood can
+    // be listed together, and stores the path hash size for filtering.
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 17 {
+        migrate_v17(connection)?;
+    }
     Ok(())
+}
+
+/// Refresh the query planner's index statistics where they are missing or
+/// stale. `analysis_limit` bounds the work to a sample of each index, so this
+/// takes milliseconds even on a large file. On open every table is checked
+/// (`0x10002`); later runs only redo tables that changed a lot.
+fn optimize(connection: &Connection, on_open: bool) {
+    let sql = if on_open {
+        "PRAGMA analysis_limit = 1000; PRAGMA optimize = 0x10002;"
+    } else {
+        "PRAGMA analysis_limit = 1000; PRAGMA optimize;"
+    };
+    if let Err(error) = connection.execute_batch(sql) {
+        warn!(%error, "could not refresh SQLite index statistics");
+    }
+}
+
+fn migrate_v17(connection: &Connection) -> Result<()> {
+    ensure_column(connection, "raw_frames", "packet_hash", "BLOB")?;
+    ensure_column(connection, "raw_frames", "path_hash_size", "INTEGER")?;
+    let transaction = connection.unchecked_transaction()?;
+    {
+        let mut frames = transaction.prepare(
+            "SELECT id, frame FROM raw_frames WHERE kind = 1 AND packet_hash IS NULL",
+        )?;
+        let mut update = transaction.prepare(
+            "UPDATE raw_frames SET packet_hash = ?2, path_hash_size = ?3 WHERE id = ?1",
+        )?;
+        let mut rows = frames.query([])?;
+        while let Some(row) = rows.next()? {
+            let frame: Vec<u8> = row.get(1)?;
+            let Some(info) = parse_meshcore_frame(&frame) else {
+                continue;
+            };
+            update.execute(params![
+                row.get::<_, i64>(0)?,
+                info.packet_hash(&frame).to_vec(),
+                meshcore_hash_size(&info),
+            ])?;
+        }
+    }
+    transaction.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_raw_kind_packet_hash
+             ON raw_frames(kind, packet_hash, id);
+         CREATE INDEX IF NOT EXISTS idx_raw_kind_gateway
+             ON raw_frames(kind, gateway, id);
+         PRAGMA user_version = 17;",
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Path hash size a MeshCore packet was sent with, in bytes. A TRACE's path
+/// holds SNR readings instead of hashes, so it has none.
+fn meshcore_hash_size(info: &MeshCoreInfo) -> Option<i64> {
+    info.trace
+        .is_none()
+        .then_some(i64::from(info.path_hash_size))
 }
 
 fn migrate_v16(connection: &Connection) -> Result<()> {
@@ -1760,7 +1932,7 @@ fn insert_reception(
             gateway_count = gateway_count + ?3,
             best_snr = CASE WHEN best_snr IS NULL OR ?4 > best_snr THEN ?4 ELSE best_snr END,
             best_rssi = CASE WHEN best_rssi IS NULL OR ?5 > best_rssi THEN ?5 ELSE best_rssi END
-         WHERE from_num = ?1 AND packet_id = ?2",
+         WHERE from_num = ?1 AND packet_id = ?2 AND packet_id > 0",
         params![
             packet.from as i64,
             packet.id as i64,
@@ -1787,13 +1959,13 @@ fn insert_reception(
             rx_frequency_error = ?5, rx_coding_rate = ?6,
             hop_limit = ?7, hop_start = ?8, via_mqtt = ?9,
             channel_name = ?12, decrypted = ?13
-         WHERE from_num = ?10 AND packet_id = ?11 AND source = 'client'",
+         WHERE from_num = ?10 AND packet_id = ?11 AND packet_id > 0 AND source = 'client'",
         "UPDATE messages SET
             source = ?1, rx_time = ?2, rx_snr = ?3, rx_rssi = ?4,
             rx_frequency_error = ?5, rx_coding_rate = ?6,
             hop_limit = ?7, hop_start = ?8, via_mqtt = ?9,
             channel_name = ?12, decrypted = ?13
-         WHERE from_num = ?10 AND packet_id = ?11 AND source = 'client'",
+         WHERE from_num = ?10 AND packet_id = ?11 AND packet_id > 0 AND source = 'client'",
     ] {
         execute_cached(
             connection,
@@ -2168,6 +2340,13 @@ fn apply_raw(connection: &Connection, raw: &RawTunnelFrame, now: i64) -> Result<
         None
     };
 
+    let (packet_hash, path_hash_size) = match &meshcore {
+        Some(info) => (
+            Some(info.packet_hash(&raw.frame).to_vec()),
+            meshcore_hash_size(info),
+        ),
+        None => (None, None),
+    };
     let (
         route_type,
         payload_type,
@@ -2215,9 +2394,9 @@ fn apply_raw(connection: &Connection, raw: &RawTunnelFrame, now: i64) -> Result<
          (kind, source, gateway, sequence, channel, rx_time, rx_rssi, rx_snr,
           frequency_error, coding_rate, frame, frame_len, route_type, payload_type,
           route_name, payload_name, path_hex, sender_hash, destination_hash,
-          channel_hash, node_name, public_key, received_at)
+          channel_hash, node_name, public_key, received_at, packet_hash, path_hash_size)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             raw.kind.wire_value() as i64,
             raw.source.as_str(),
@@ -2242,6 +2421,8 @@ fn apply_raw(connection: &Connection, raw: &RawTunnelFrame, now: i64) -> Result<
             node_name,
             public_key,
             now,
+            packet_hash,
+            path_hash_size,
         ],
     )?;
 
@@ -2383,6 +2564,7 @@ fn stats(connection: &Connection) -> Result<Stats> {
     let (messages, messages_24h): (i64, i64) = connection.query_row(
         "SELECT COUNT(*), COALESCE(SUM(m.received_at >= ?1), 0) FROM messages m
          JOIN packets p ON p.from_num = m.from_num AND p.packet_id = m.packet_id
+                       AND p.packet_id > 0
          WHERE p.transport <> 0",
         params![since],
         |row| Ok((row.get(0)?, row.get(1)?)),
@@ -2474,11 +2656,16 @@ fn stats(connection: &Connection) -> Result<Stats> {
         }
     }
 
+    // One pass over `packets` gives both the per-channel counts (internal
+    // packets excluded) and the channel list (all packets). Each channel's
+    // senders are fetched separately, only when asked for: with hundreds of
+    // channels the breakdown made up most of this payload.
     let mut channel_counts = Vec::new();
+    let mut channel_list = Vec::new();
     {
         let mut window_map: HashMap<String, (i64, i64)> = HashMap::new();
         {
-            let mut statement = connection.prepare(
+            let mut statement = connection.prepare_cached(
                 "SELECT CASE WHEN channel_name <> '' THEN channel_name
                               ELSE '#' || channel END AS channel_key,
                         COUNT(*), COALESCE(SUM(bytes), 0)
@@ -2498,69 +2685,70 @@ fn stats(connection: &Connection) -> Result<Stats> {
             }
         }
 
-        let mut node_statement = connection.prepare(
-            "SELECT p.from_num,
-                    COALESCE(NULLIF(n.long_name, ''), NULLIF(n.short_name, ''),
-                             printf('!%08x', p.from_num)),
-                    COUNT(*), COALESCE(SUM(p.bytes), 0)
-             FROM packets p LEFT JOIN nodes n ON n.num = p.from_num
-             WHERE p.transport <> 0
-               AND ((?2 <> '' AND p.channel_name = ?2)
-                    OR (?2 = '' AND p.channel = ?1))
-             GROUP BY p.from_num ORDER BY COUNT(*) DESC, p.from_num",
-        )?;
-        let mut statement = connection.prepare(
-            "SELECT MIN(p.channel) AS channel,
-                    CASE WHEN p.channel_name <> '' THEN p.channel_name ELSE '' END AS name,
-                    CASE WHEN p.channel_name <> '' THEN p.channel_name
-                         ELSE '#' || p.channel END AS channel_key,
-                    COUNT(*), COALESCE(SUM(p.bytes), 0)
-             FROM packets p
-             WHERE p.transport <> 0
-             GROUP BY channel_key
-             ORDER BY COUNT(*) DESC, name, channel",
+        let mut statement = connection.prepare_cached(
+            "SELECT MIN(CASE WHEN transport <> 0 THEN channel END),
+                    MIN(channel),
+                    CASE WHEN channel_name <> '' THEN channel_name ELSE '' END AS name,
+                    CASE WHEN channel_name <> '' THEN channel_name
+                         ELSE '#' || channel END AS channel_key,
+                    COALESCE(SUM(transport <> 0), 0),
+                    COALESCE(SUM(CASE WHEN transport <> 0 THEN bytes ELSE 0 END), 0),
+                    COUNT(DISTINCT CASE WHEN transport <> 0 THEN from_num END)
+             FROM packets
+             GROUP BY channel_key",
         )?;
         let rows = statement.query_map([], |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, i64>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
+                row.get::<_, String>(3)?,
                 row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
             ))
         })?;
         for row in rows {
-            let (channel, name, key, count, bytes) = row?;
-            let mut nodes = Vec::new();
-            for row in node_statement.query_map(params![channel, name], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })? {
-                let (num, name, node_count, node_bytes) = row?;
-                nodes.push(ChannelNodeCount {
-                    num,
-                    name,
-                    count: node_count,
-                    bytes: node_bytes,
-                    percent: percent(node_count, count),
-                });
-            }
+            let (counted_channel, any_channel, name, key, count, bytes, node_count) = row?;
+            channel_list.push(ChannelInfo {
+                channel: any_channel,
+                name: name.clone(),
+                role: 0,
+                key: key.clone(),
+            });
+            let Some(channel) = counted_channel else {
+                continue;
+            };
             let (window_count, window_bytes) = window_map.get(&key).copied().unwrap_or((0, 0));
             channel_counts.push(ChannelCount {
                 channel,
                 name,
+                key,
                 count,
                 bytes,
                 packets_per_hour: window_count as f64,
                 bytes_per_hour: window_bytes as f64,
                 percent: percent(count, totals.packets),
-                nodes,
+                node_count,
+                nodes: Vec::new(),
             });
         }
+        channel_counts.sort_by(|left, right| {
+            right
+                .count
+                .cmp(&left.count)
+                .then_with(|| left.name.cmp(&right.name))
+                .then_with(|| left.channel.cmp(&right.channel))
+        });
+        channel_list.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.channel.cmp(&right.channel))
+        });
+    }
+    if channel_list.is_empty() {
+        // No packets yet: fall back to the configured channel table.
+        channel_list = channels(connection)?;
     }
 
     let mut transports = Vec::new();
@@ -2618,8 +2806,58 @@ fn stats(connection: &Connection) -> Result<Stats> {
         channels: channel_counts,
         transports,
         top_nodes,
-        channel_list: channels(connection)?,
+        channel_list,
     })
+}
+
+/// Senders on one channel (`key` as in [`ChannelCount::key`]), busiest first.
+fn channel_nodes(connection: &Connection, key: &str) -> Result<Vec<ChannelNodeCount>> {
+    let index = key
+        .strip_prefix('#')
+        .and_then(|index| index.parse::<i64>().ok());
+    let sql = "SELECT p.from_num,
+                COALESCE(NULLIF(n.long_name, ''), NULLIF(n.short_name, ''),
+                         printf('!%08x', p.from_num)),
+                COUNT(*), COALESCE(SUM(p.bytes), 0)
+         FROM packets p LEFT JOIN nodes n ON n.num = p.from_num
+         WHERE p.transport <> 0 AND CHANNEL_FILTER
+         GROUP BY p.from_num ORDER BY COUNT(*) DESC, p.from_num";
+    // An unnamed channel is known by its index only.
+    let (sql, value): (String, rusqlite::types::Value) = match index {
+        Some(index) => (
+            sql.replace("CHANNEL_FILTER", "p.channel = ?1 AND p.channel_name = ''"),
+            index.into(),
+        ),
+        None => (
+            sql.replace("CHANNEL_FILTER", "p.channel_name = ?1"),
+            key.to_owned().into(),
+        ),
+    };
+    let mut statement = connection.prepare_cached(&sql)?;
+    let rows = statement.query_map(params![value], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut nodes = Vec::new();
+    for row in rows {
+        let (num, name, count, bytes) = row?;
+        nodes.push(ChannelNodeCount {
+            num,
+            name,
+            count,
+            bytes,
+            percent: 0.0,
+        });
+    }
+    let total: i64 = nodes.iter().map(|node| node.count).sum();
+    for node in &mut nodes {
+        node.percent = percent(node.count, total);
+    }
+    Ok(nodes)
 }
 
 fn messages(connection: &Connection, channel: Option<&str>, limit: usize) -> Result<Vec<Message>> {
@@ -2637,6 +2875,7 @@ fn messages(connection: &Connection, channel: Option<&str>, limit: usize) -> Res
          FROM messages m
          LEFT JOIN nodes n ON n.num = m.from_num
          LEFT JOIN packets p ON p.from_num = m.from_num AND p.packet_id = m.packet_id
+                             AND p.packet_id > 0
          WHERE (?1 IS NULL
                 OR (?1 GLOB '#*' AND m.channel = CAST(SUBSTR(?1, 2) AS INTEGER))
                 OR m.channel_name = ?1)
@@ -2670,6 +2909,8 @@ fn messages(connection: &Connection, channel: Option<&str>, limit: usize) -> Res
             network: "meshtastic",
             sent_at: None,
             meshcore_receptions: Vec::new(),
+            region_code: None,
+            region: None,
         })
     })?;
     let mut out = Vec::new();
@@ -2763,6 +3004,10 @@ fn meshcore_messages(
         if channel.is_some_and(|wanted| wanted != channel_name) {
             continue;
         }
+        let region_code = info.transport_codes.map(|[scope, _]| scope);
+        let region = region_code
+            .and_then(|scope| keys.region_for(info.payload_type, payload, scope))
+            .map(str::to_owned);
         // Group text is "sender name: message".
         let (sender, text) = match group.text.split_once(": ") {
             Some((sender, text)) => (sender.to_owned(), text.to_owned()),
@@ -2798,6 +3043,8 @@ fn meshcore_messages(
             network: "meshcore",
             sent_at: group.timestamp.map(i64::from),
             meshcore_receptions: vec![reception(&info)],
+            region_code: region_code.map(i64::from),
+            region,
         });
     }
     Ok(out)
@@ -2962,6 +3209,10 @@ fn jraw_stats(
         )?;
         let mut rows = statement.query(params![since, JRAW_STATS_SCAN])?;
         let mut seen_messages: HashSet<Vec<u8>> = HashSet::new();
+        // Copies of one packet share a hash; per-packet counts use the first.
+        let mut seen_packets: HashSet<[u8; 8]> = HashSet::new();
+        let mut hash_sizes: HashMap<String, i64> = HashMap::new();
+        let mut scanned = 0i64;
         let mut channels: HashMap<String, i64> = HashMap::new();
         let mut senders: HashMap<String, i64> = HashMap::new();
         let mut relays: HashMap<String, i64> = HashMap::new();
@@ -2975,6 +3226,22 @@ fn jraw_stats(
             };
             let payload = info.payload(&frame);
             let path = info.path_hashes();
+            scanned += 1;
+            let first_copy = seen_packets.insert(info.packet_hash(&frame));
+            if first_copy {
+                let size = match meshcore_hash_size(&info) {
+                    Some(size) => format!("{size}-byte"),
+                    None => "TRACE (no path hashes)".to_owned(),
+                };
+                *hash_sizes.entry(size).or_default() += 1;
+                let region = match info.transport_codes {
+                    None => "not region-scoped".to_owned(),
+                    Some([scope, _]) => keys
+                        .region_for(info.payload_type, payload, scope)
+                        .map_or_else(|| format!("code 0x{scope:04x} (unknown)"), str::to_owned),
+                };
+                *regions.entry(region).or_default() += 1;
+            }
             if info.trace.is_none() && info.route_type <= 1 {
                 with_path += 1;
                 hops += path.len() as i64;
@@ -2988,12 +3255,8 @@ fn jraw_stats(
                 };
                 *relays.entry(label).or_default() += 1;
             }
-            if let Some([scope, _]) = info.transport_codes {
+            if info.transport_codes.is_some() && first_copy {
                 scoped += 1;
-                let label = keys
-                    .region_for(info.payload_type, payload, scope)
-                    .map_or_else(|| format!("0x{scope:04x} (unknown)"), str::to_owned);
-                *regions.entry(label).or_default() += 1;
             }
             if info.payload_type == 0x05 && seen_messages.insert(payload.to_vec()) {
                 group_messages += 1;
@@ -3013,6 +3276,19 @@ fn jraw_stats(
                 *channels.entry(label).or_default() += 1;
             }
         }
+        let packets = seen_packets.len() as i64;
+        let mut packet_card = card(
+            "Packets",
+            packets,
+            format!("distinct, in 24h · {scanned} copies heard"),
+        );
+        if packets > 0 {
+            packet_card.sub = format!(
+                "distinct, in 24h · {scanned} copies, {:.1} per packet",
+                scanned as f64 / packets as f64
+            );
+        }
+        cards.push(packet_card);
         cards.push(card(
             "Group messages",
             group_messages,
@@ -3021,7 +3297,7 @@ fn jraw_stats(
         cards.push(card(
             "Region-scoped",
             scoped,
-            "frames with a region code, in 24h".to_owned(),
+            "distinct packets with a region code, in 24h".to_owned(),
         ));
         if with_path > 0 {
             cards.push(StatCard {
@@ -3049,10 +3325,15 @@ fn jraw_stats(
             "appearances in frame paths, last 24 hours",
             count_buckets(relays, 20),
         ));
-        tables.push(table(
+        tables.push(pie(
             "Regions",
-            "region-scoped frames, last 24 hours",
+            "distinct packets, last 24 hours",
             count_buckets(regions, 15),
+        ));
+        tables.push(pie(
+            "Path hash sizes",
+            "distinct packets, last 24 hours",
+            count_buckets(hash_sizes, 5),
         ));
     } else {
         cards.push(card(
@@ -3174,6 +3455,255 @@ fn metric_stats(
         stddev: Some(variance.sqrt()),
         count,
     }
+}
+
+/// MeshCore TRACE packets and node discovery rounds heard, newest first.
+///
+/// A trace is one packet whose copies grow an SNR reading per hop; its copies
+/// are listed together. A discovery round is a zero-hop request plus the
+/// answers of the repeaters that heard it, tied together by their tag.
+fn meshcore_traces(connection: &Connection, limit: usize) -> Result<Vec<MeshCoreTraceEntry>> {
+    let limit = limit.clamp(1, 500);
+    let directory = MeshCoreDirectory::load(connection)?;
+    let mut statement = connection.prepare_cached(
+        "SELECT frame, gateway, rx_snr, rx_rssi, received_at FROM raw_frames
+         WHERE kind = 1 AND payload_type IN (9, 11)
+         ORDER BY id DESC LIMIT ?1",
+    )?;
+    let mut rows = statement.query(params![MESHCORE_TRACE_SCAN])?;
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<MeshCoreTraceEntry> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let frame: Vec<u8> = row.get(0)?;
+        let Some(info) = parse_meshcore_frame(&frame) else {
+            continue;
+        };
+        let gateway_id = format!("!{:08x}", row.get::<_, i64>(1)? as u32);
+        let rx_snr: Option<f64> = row.get(2)?;
+        let rx_rssi: Option<i64> = row.get(3)?;
+        let received_at: i64 = row.get(4)?;
+        let (key, tag) = if let Some(trace) = &info.trace {
+            (format!("trace:{}", hex(&info.packet_hash(&frame))), trace.tag)
+        } else if let Some(discover) = &info.discover {
+            (format!("discover:{:08x}", discover.tag), discover.tag)
+        } else {
+            continue;
+        };
+        let at = *index.entry(key).or_insert_with(|| {
+            out.push(MeshCoreTraceEntry {
+                kind: if info.trace.is_some() { "trace" } else { "discover" },
+                tag: format!("{tag:08x}"),
+                first_heard: received_at,
+                last_heard: received_at,
+                route: Vec::new(),
+                hash_width: None,
+                copies: Vec::new(),
+                requests: Vec::new(),
+                responses: Vec::new(),
+            });
+            out.len() - 1
+        });
+        let entry = &mut out[at];
+        // Rows arrive newest first.
+        entry.first_heard = received_at;
+        if let Some(trace) = &info.trace {
+            if entry.route.is_empty() {
+                entry.route = trace
+                    .route
+                    .iter()
+                    .map(|hash| directory.resolve(hash, true))
+                    .collect();
+                entry.hash_width = Some(1i64 << (trace.flags & 0x03));
+            }
+            entry.copies.insert(
+                0,
+                TraceCopy {
+                    received_at,
+                    gateway_id,
+                    rx_snr,
+                    rx_rssi,
+                    snrs: trace
+                        .snr_quarters
+                        .iter()
+                        .map(|quarters| f64::from(*quarters) / 4.0)
+                        .collect(),
+                    last_hop: last_hop_match(&info, &directory),
+                },
+            );
+        } else if let Some(discover) = &info.discover {
+            if discover.request {
+                entry.requests.insert(
+                    0,
+                    DiscoverRequest {
+                        received_at,
+                        gateway_id,
+                        rx_snr,
+                        rx_rssi,
+                        filter: discover.filter.map(i64::from),
+                    },
+                );
+            } else {
+                let node = discover.public_key.as_deref().map(|key| {
+                    let mut node = directory.resolve(&hex(key), false);
+                    node.hash.truncate(8);
+                    node
+                });
+                entry.responses.insert(
+                    0,
+                    DiscoverResponse {
+                        received_at,
+                        gateway_id,
+                        rx_snr,
+                        rx_rssi,
+                        node,
+                        node_type: discover.node_type.map(i64::from),
+                        snr_at_node: discover.snr_quarters.map(|quarters| f64::from(quarters) / 4.0),
+                        prefix_only: discover
+                            .public_key
+                            .as_ref()
+                            .is_some_and(|key| key.len() < 32),
+                    },
+                );
+            }
+        }
+    }
+    out.truncate(limit);
+    Ok(out)
+}
+
+#[derive(Default)]
+struct MetricSums {
+    min: Option<f64>,
+    max: Option<f64>,
+    sum: f64,
+    sum_squares: f64,
+    count: i64,
+}
+
+impl MetricSums {
+    fn add(&mut self, value: Option<f64>) {
+        let Some(value) = value else {
+            return;
+        };
+        self.min = Some(self.min.map_or(value, |min| min.min(value)));
+        self.max = Some(self.max.map_or(value, |max| max.max(value)));
+        self.sum += value;
+        self.sum_squares += value * value;
+        self.count += 1;
+    }
+
+    fn stats(&self) -> MetricStats {
+        metric_stats(
+            self.min,
+            self.max,
+            Some(self.sum),
+            Some(self.sum_squares),
+            self.count,
+        )
+    }
+}
+
+/// Last-hop statistics of one gateway over its newest MeshCore frames: who
+/// it hears each copy from and how well. Frames whose last hop cannot be
+/// told (direct routes, anonymous senders) are only counted.
+fn meshcore_relays(
+    connection: &Connection,
+    gateway: i64,
+    limit: usize,
+) -> Result<MeshCoreRelayStats> {
+    let limit = limit.clamp(1, 500);
+    let directory = MeshCoreDirectory::load(connection)?;
+    let mut statement = connection.prepare_cached(
+        "SELECT frame, rx_rssi, rx_snr, frequency_error, received_at FROM raw_frames
+         WHERE kind = 1 AND gateway = ?1
+         ORDER BY id DESC LIMIT ?2",
+    )?;
+    let mut rows = statement.query(params![gateway, MESHCORE_RELAY_SCAN])?;
+    struct Relay {
+        via: &'static str,
+        node: HashMatch,
+        frames: i64,
+        rssi: MetricSums,
+        snr: MetricSums,
+        frequency_error: MetricSums,
+        samples: Vec<MeshCoreRelaySample>,
+    }
+    let mut relays: HashMap<String, Relay> = HashMap::new();
+    let (mut frames, mut unattributed) = (0i64, 0i64);
+    let mut oldest: Option<i64> = None;
+    while let Some(row) = rows.next()? {
+        let frame: Vec<u8> = row.get(0)?;
+        let Some(info) = parse_meshcore_frame(&frame) else {
+            continue;
+        };
+        frames += 1;
+        let received_at: i64 = row.get(4)?;
+        oldest = Some(received_at);
+        let Some(hop) = last_hop_match(&info, &directory) else {
+            unattributed += 1;
+            continue;
+        };
+        let rssi = row.get::<_, Option<i64>>(1)?.map(|value| value as f64);
+        let snr: Option<f64> = row.get(2)?;
+        let frequency_error: Option<f64> = row.get(3)?;
+        // A node is heard under 1-, 2- and 3-byte hashes; when the hash can
+        // only be one known node, its copies count together.
+        let identity = directory
+            .unique_key(&hop.node.hash, hop.via == "repeater")
+            .map_or_else(|| hop.node.hash.clone(), str::to_owned);
+        let key = format!("{}:{identity}", hop.via);
+        let relay = relays.entry(key.clone()).or_insert_with(|| Relay {
+            via: hop.via,
+            node: hop.node.clone(),
+            frames: 0,
+            rssi: MetricSums::default(),
+            snr: MetricSums::default(),
+            frequency_error: MetricSums::default(),
+            samples: Vec::new(),
+        });
+        relay.frames += 1;
+        relay.rssi.add(rssi);
+        relay.snr.add(snr);
+        relay.frequency_error.add(frequency_error);
+        if relay.samples.len() < MESHCORE_RELAY_SAMPLES {
+            relay.samples.push(MeshCoreRelaySample {
+                key,
+                received_at,
+                rx_rssi: rssi,
+                rx_snr: snr,
+                rx_frequency_error: frequency_error,
+            });
+        }
+    }
+    let mut list: Vec<(String, Relay)> = relays.into_iter().collect();
+    list.sort_by(|left, right| right.1.frames.cmp(&left.1.frames).then_with(|| left.0.cmp(&right.0)));
+    list.truncate(limit);
+    let mut series = Vec::new();
+    let relays = list
+        .into_iter()
+        .enumerate()
+        .map(|(rank, (key, relay))| {
+            if rank < MESHCORE_RELAY_TIMELINES {
+                series.extend(relay.samples);
+            }
+            MeshCoreRelay {
+                key,
+                via: relay.via,
+                node: relay.node,
+                frames: relay.frames,
+                rssi: relay.rssi.stats(),
+                snr: relay.snr.stats(),
+                frequency_error: relay.frequency_error.stats(),
+            }
+        })
+        .collect();
+    Ok(MeshCoreRelayStats {
+        frames,
+        unattributed,
+        since: oldest,
+        relays,
+        series,
+    })
 }
 
 fn relay_series(connection: &Connection, receiver: &str, limit: usize) -> Result<Vec<RelaySample>> {
@@ -3390,6 +3920,7 @@ fn packet_list(connection: &Connection, filter: &PacketFilter) -> Result<Vec<Pac
                           WHERE r.from_num = p.from_num AND r.packet_id = p.packet_id), ''),
                 COALESCE((SELECT m.text FROM messages m
                           WHERE m.from_num = p.from_num AND m.packet_id = p.packet_id
+                            AND m.packet_id > 0
                           LIMIT 1), '')
          FROM packets p
          LEFT JOIN nodes fn ON fn.num = p.from_num
@@ -3551,6 +4082,7 @@ fn direct_nodes(connection: &Connection, receiver: &str, limit: usize) -> Result
                 MAX(r.rx_snr), MAX(r.rx_rssi), COUNT(*), n.last_heard
          FROM packet_receptions r
          JOIN packets p ON p.from_num = r.from_num AND p.packet_id = r.packet_id
+                       AND p.packet_id > 0
          JOIN nodes n ON n.num = r.from_num
          WHERE r.receiver = ?1 AND p.transport <> 0
            AND r.hop_start IS NOT NULL AND r.hop_start = r.hop_limit
@@ -3623,6 +4155,7 @@ fn node_packets(connection: &Connection, num: i64, limit: usize) -> Result<Vec<P
                 COALESCE(p.decrypted, 0), p.hop_start, p.hop_limit,
                 COALESCE((SELECT m.text FROM messages m
                           WHERE m.from_num = p.from_num AND m.packet_id = p.packet_id
+                            AND m.packet_id > 0
                           LIMIT 1), '')
          FROM packets p
          WHERE p.from_num = ?1
@@ -3714,6 +4247,20 @@ impl MeshCoreDirectory {
             }
         }
         Ok(Self { nodes })
+    }
+
+    /// Public key of the only known node `hash` can be, if exactly one is.
+    fn unique_key(&self, hash: &str, forwarders_only: bool) -> Option<&str> {
+        let mut found = None;
+        for (key, _, forwards) in &self.nodes {
+            if (*forwards || !forwarders_only) && !hash.is_empty() && key.starts_with(hash) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(key.as_str());
+            }
+        }
+        found
     }
 
     /// Nodes whose public key starts with `hash`. Short hashes collide, so
@@ -3839,6 +4386,10 @@ pub struct RawFilter {
     pub region: Option<String>,
     /// Text to find in contents, names, channels, regions and hashes.
     pub search: Option<String>,
+    /// MeshCore path hash size in bytes (1, 2 or 3).
+    pub path_hash_size: Option<i64>,
+    /// List each MeshCore packet once, with every copy heard as a reception.
+    pub group: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -3847,6 +4398,7 @@ pub struct RawFilterOptions {
     pub routes: Vec<PacketFilterOption>,
     pub channels: Vec<PacketFilterOption>,
     pub regions: Vec<PacketFilterOption>,
+    pub hash_sizes: Vec<PacketFilterOption>,
 }
 
 fn raw_filter_options(
@@ -3909,6 +4461,14 @@ fn raw_filter_options(
         // Named channels first, then unknown hashes, each by frame count.
         out.channels
             .sort_by_key(|channel| (channel.label.ends_with("(no key)"), -channel.count));
+        out.hash_sizes = grouped(
+            "SELECT path_hash_size, path_hash_size || '-byte path hashes', COUNT(*)
+             FROM raw_frames WHERE kind = ?1 AND path_hash_size IS NOT NULL
+             GROUP BY path_hash_size ORDER BY path_hash_size",
+        )?
+        .into_iter()
+        .map(option)
+        .collect();
 
         let scoped: i64 = connection.query_row(
             "SELECT COUNT(*) FROM raw_frames WHERE kind = 1 AND route_type IN (0, 3)",
@@ -3959,151 +4519,250 @@ fn raw_frame_matches(frame: &RawFrame, needle: &str) -> bool {
         || frame.destination.as_ref().is_some_and(hash)
 }
 
+const RAW_FRAME_COLUMNS: &str = "id, kind, source, gateway, sequence, channel, rx_time,
+    rx_rssi, rx_snr, frequency_error, coding_rate, frame, frame_len, route_type,
+    payload_type, route_name, payload_name, path_hex, sender_hash, destination_hash,
+    channel_hash, node_name, public_key, received_at, COALESCE(decrypted, 0), packet_hash";
+
+/// A stored raw frame as listed, with what the known keys and nodes reveal.
+fn raw_frame_from_row(
+    row: &rusqlite::Row<'_>,
+    keys: &MeshCoreKeys,
+    directory: &MeshCoreDirectory,
+) -> rusqlite::Result<RawFrame> {
+    let kind: i64 = row.get(1)?;
+    let frame_bytes = row.get::<_, Vec<u8>>(11)?;
+    let meshcore = if kind == 1 {
+        parse_meshcore_frame(&frame_bytes)
+    } else {
+        None
+    };
+    let view = meshcore
+        .as_ref()
+        .map(|info| meshcore_view(info, &frame_bytes, keys, directory))
+        .unwrap_or_default();
+    let rx_snr: Option<f64> = row.get(8)?;
+    let rx_rssi: Option<i64> = row.get(7)?;
+    Ok(RawFrame {
+        id: row.get(0)?,
+        kind,
+        kind_name: match kind {
+            1 => "jencore",
+            2 => "jenrnode",
+            3 => "meshtastic",
+            _ => "unknown",
+        }
+        .to_owned(),
+        source: row.get(2)?,
+        gateway: row.get(3)?,
+        gateway_id: format!("!{:08x}", row.get::<_, i64>(3)? as u32),
+        sequence: row.get(4)?,
+        channel: row.get(5)?,
+        rx_time: row.get(6)?,
+        rx_rssi,
+        rx_snr,
+        frequency_error: row.get(9)?,
+        coding_rate: row.get(10)?,
+        frame_len: row.get(12)?,
+        frame_hex: hex(&frame_bytes),
+        route_type: row.get(13)?,
+        payload_type: row.get(14)?,
+        route_name: row.get(15)?,
+        payload_name: row.get(16)?,
+        path_hex: row.get(17)?,
+        path_hash_size: meshcore.as_ref().and_then(meshcore_hash_size),
+        payload_text: view
+            .text
+            .or_else(|| meshcore.as_ref().and_then(|info| info.payload_text.clone())),
+        node_type: meshcore
+            .as_ref()
+            .and_then(|info| info.node_type)
+            .map(i64::from),
+        // Frames stored by an older build may lack hashes the parser reads now.
+        sender_hash: row.get::<_, Option<String>>(18)?.or_else(|| {
+            meshcore
+                .as_ref()
+                .and_then(|info| info.sender_hash.clone())
+        }),
+        destination_hash: row.get::<_, Option<String>>(19)?.or_else(|| {
+            meshcore
+                .as_ref()
+                .and_then(|info| info.destination_hash.clone())
+        }),
+        channel_hash: row.get(20)?,
+        node_name: row.get(21)?,
+        public_key: row.get::<_, Option<Vec<u8>>>(22)?.map(|key| hex(&key)),
+        received_at: row.get(23)?,
+        decrypted: row.get::<_, i64>(24)? != 0 || view.decrypted,
+        packet_hash: row.get::<_, Option<Vec<u8>>>(25)?.map(|hash| hex(&hash)),
+        path: view.path,
+        sender: view.sender,
+        destination: view.destination,
+        region_code: view.region_code,
+        region: view.region,
+        channel_name: view.channel_name,
+        channel_candidates: view.channel_candidates,
+        sent_at: view.sent_at,
+        trace_tag: view.trace_tag,
+        trace: view.trace,
+        latitude: view.latitude,
+        longitude: view.longitude,
+        last_hop: meshcore
+            .as_ref()
+            .and_then(|info| last_hop_match(info, directory)),
+        receptions: Vec::new(),
+        reception_count: 1,
+        gateway_count: 1,
+        best_snr: rx_snr,
+        best_rssi: rx_rssi,
+    })
+}
+
+/// Who transmitted a MeshCore frame copy, matched against known nodes.
+fn last_hop_match(info: &MeshCoreInfo, directory: &MeshCoreDirectory) -> Option<LastHopMatch> {
+    match info.last_hop()? {
+        LastHop::Repeater(hash) => Some(LastHopMatch {
+            node: directory.resolve(&hash, true),
+            via: "repeater",
+        }),
+        LastHop::Sender(hash) => {
+            let mut node = directory.resolve(&hash, false);
+            // Adverts and discovery answers name the sender by full key;
+            // a short prefix is enough to show.
+            if node.hash.len() > 8 {
+                node.hash.truncate(8);
+            }
+            Some(LastHopMatch { node, via: "sender" })
+        }
+    }
+}
+
+/// One copy of a MeshCore packet as heard: where, how well, and by which path.
+fn frame_reception(frame: &RawFrame) -> FrameReception {
+    FrameReception {
+        id: frame.id,
+        received_at: frame.received_at,
+        gateway_id: frame.gateway_id.clone(),
+        source: frame.source.clone(),
+        rx_snr: frame.rx_snr,
+        rx_rssi: frame.rx_rssi,
+        frequency_error: frame.frequency_error,
+        route_name: frame.route_name.clone(),
+        path_hash_size: frame.path_hash_size,
+        path: frame.path.clone(),
+        trace: frame.trace.clone(),
+        last_hop: frame.last_hop.clone(),
+    }
+}
+
+/// `needle` is already lowercase.
+fn reception_matches(reception: &FrameReception, needle: &str) -> bool {
+    let hash = |found: &HashMatch| {
+        contains_folded(&found.hash, needle)
+            || found.names.iter().any(|name| contains_folded(name, needle))
+    };
+    contains_folded(&reception.gateway_id, needle)
+        || reception.path.iter().any(hash)
+        || reception.trace.iter().any(|hop| hash(&hop.node))
+        || reception.last_hop.as_ref().is_some_and(|hop| hash(&hop.node))
+}
+
+/// Filters that need the parsed frame. `search` is already lowercase.
+struct ParsedFilter<'a> {
+    decrypted: Option<bool>,
+    region: Option<&'a str>,
+    search: Option<String>,
+}
+
+impl<'a> ParsedFilter<'a> {
+    fn new(filter: &'a RawFilter) -> Self {
+        Self {
+            decrypted: filter.decrypted,
+            region: filter.region.as_deref().filter(|name| !name.is_empty()),
+            search: filter
+                .search
+                .as_deref()
+                .map(|text| text.trim().to_lowercase())
+                .filter(|text| !text.is_empty()),
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.decrypted.is_some() || self.region.is_some() || self.search.is_some()
+    }
+
+    fn matches(&self, frame: &RawFrame) -> bool {
+        if self.decrypted.is_some_and(|wanted| frame.decrypted != wanted) {
+            return false;
+        }
+        let region_matches = match self.region {
+            None | Some("any") => true,
+            Some("unknown") => frame.region.is_none(),
+            Some(name) => frame.region.as_deref() == Some(name),
+        };
+        if !region_matches {
+            return false;
+        }
+        match self.search.as_deref() {
+            None => true,
+            Some(needle) => {
+                raw_frame_matches(frame, needle)
+                    || frame
+                        .receptions
+                        .iter()
+                        .any(|reception| reception_matches(reception, needle))
+            }
+        }
+    }
+}
+
+/// SQL condition for the filters stored as columns; parameters ?3 to ?8.
+const RAW_COLUMN_FILTERS: &str = "(?1 IS NULL OR kind = ?1)
+    AND (?3 IS NULL OR payload_type = ?3)
+    AND (?4 IS NULL OR route_type = ?4)
+    AND (?5 IS NULL OR channel_hash = ?5)
+    AND (?6 = 0 OR payload_type IN (5, 6))
+    AND (?7 = 0 OR route_type IN (0, 3))
+    AND (?8 IS NULL OR path_hash_size = ?8)";
+
 fn raw_frames(
     connection: &Connection,
     filter: &RawFilter,
     limit: usize,
     keys: &MeshCoreKeys,
 ) -> Result<Vec<RawFrame>> {
+    if filter.group && filter.kind == Some(1) {
+        return meshcore_packets(connection, filter, limit, keys);
+    }
     let limit = limit.clamp(1, 500);
-    let kind = filter.kind;
-    let search = filter
-        .search
-        .as_deref()
-        .map(|text| text.trim().to_lowercase())
-        .filter(|text| !text.is_empty());
-    let region = filter.region.as_deref().filter(|name| !name.is_empty());
+    let parsed = ParsedFilter::new(filter);
     // Decryption state, region names and text are only known after parsing a
     // frame, so those filters read further back than `limit` rows.
-    let parsed_filters = filter.decrypted.is_some() || region.is_some() || search.is_some();
-    let scan = if parsed_filters {
+    let scan = if parsed.active() {
         RAW_FILTER_SCAN
     } else {
         limit as i64
     };
     let directory = MeshCoreDirectory::load(connection)?;
-    let mut statement = connection.prepare(
-        "SELECT id, kind, source, gateway, sequence, channel, rx_time, rx_rssi, rx_snr,
-                frequency_error, coding_rate, frame, frame_len, route_type,
-                payload_type, route_name, payload_name, path_hex, sender_hash,
-                destination_hash, channel_hash, node_name, public_key, received_at,
-                COALESCE(decrypted, 0)
-         FROM raw_frames
-         WHERE (?1 IS NULL OR kind = ?1)
-           AND (?3 IS NULL OR payload_type = ?3)
-           AND (?4 IS NULL OR route_type = ?4)
-           AND (?5 IS NULL OR channel_hash = ?5)
-           AND (?6 = 0 OR payload_type IN (5, 6))
-           AND (?7 = 0 OR route_type IN (0, 3))
-         ORDER BY id DESC LIMIT ?2",
-    )?;
-    let build = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawFrame> {
-        let kind: i64 = row.get(1)?;
-        let frame_bytes = row.get::<_, Vec<u8>>(11)?;
-        let meshcore = if kind == 1 {
-            parse_meshcore_frame(&frame_bytes)
-        } else {
-            None
-        };
-        let view = meshcore
-            .as_ref()
-            .map(|info| meshcore_view(info, &frame_bytes, keys, &directory))
-            .unwrap_or_default();
-        Ok(RawFrame {
-            id: row.get(0)?,
-            kind,
-            kind_name: match kind {
-                1 => "jencore",
-                2 => "jenrnode",
-                3 => "meshtastic",
-                _ => "unknown",
-            }
-            .to_owned(),
-            source: row.get(2)?,
-            gateway: row.get(3)?,
-            gateway_id: format!("!{:08x}", row.get::<_, i64>(3)? as u32),
-            sequence: row.get(4)?,
-            channel: row.get(5)?,
-            rx_time: row.get(6)?,
-            rx_rssi: row.get(7)?,
-            rx_snr: row.get(8)?,
-            frequency_error: row.get(9)?,
-            coding_rate: row.get(10)?,
-            frame_len: row.get(12)?,
-            frame_hex: hex(&frame_bytes),
-            route_type: row.get(13)?,
-            payload_type: row.get(14)?,
-            route_name: row.get(15)?,
-            payload_name: row.get(16)?,
-            path_hex: row.get(17)?,
-            path_hash_size: meshcore.as_ref().map(|info| i64::from(info.path_hash_size)),
-            payload_text: view
-                .text
-                .or_else(|| meshcore.as_ref().and_then(|info| info.payload_text.clone())),
-            node_type: meshcore
-                .as_ref()
-                .and_then(|info| info.node_type)
-                .map(i64::from),
-            // Frames stored by an older build may lack hashes the parser reads now.
-            sender_hash: row.get::<_, Option<String>>(18)?.or_else(|| {
-                meshcore
-                    .as_ref()
-                    .and_then(|info| info.sender_hash.clone())
-            }),
-            destination_hash: row.get::<_, Option<String>>(19)?.or_else(|| {
-                meshcore
-                    .as_ref()
-                    .and_then(|info| info.destination_hash.clone())
-            }),
-            channel_hash: row.get(20)?,
-            node_name: row.get(21)?,
-            public_key: row.get::<_, Option<Vec<u8>>>(22)?.map(|key| hex(&key)),
-            received_at: row.get(23)?,
-            decrypted: row.get::<_, i64>(24)? != 0 || view.decrypted,
-            path: view.path,
-            sender: view.sender,
-            destination: view.destination,
-            region_code: view.region_code,
-            region: view.region,
-            channel_name: view.channel_name,
-            channel_candidates: view.channel_candidates,
-            sent_at: view.sent_at,
-            trace_tag: view.trace_tag,
-            trace: view.trace,
-            latitude: view.latitude,
-            longitude: view.longitude,
-        })
-    };
+    let mut statement = connection.prepare(&format!(
+        "SELECT {RAW_FRAME_COLUMNS} FROM raw_frames
+         WHERE {RAW_COLUMN_FILTERS}
+         ORDER BY id DESC LIMIT ?2"
+    ))?;
     let mut rows = statement.query(params![
-        kind,
+        filter.kind,
         scan,
         filter.payload_type,
         filter.route_type,
         filter.channel_hash,
-        filter.decrypted.is_some(),
-        region.is_some(),
+        parsed.decrypted.is_some(),
+        parsed.region.is_some(),
+        filter.path_hash_size,
     ])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        let frame = build(row)?;
-        if filter
-            .decrypted
-            .is_some_and(|wanted| frame.decrypted != wanted)
-        {
-            continue;
-        }
-        let region_matches = match region {
-            None | Some("any") => true,
-            Some("unknown") => frame.region.is_none(),
-            Some(name) => frame.region.as_deref() == Some(name),
-        };
-        if !region_matches {
-            continue;
-        }
-        if search
-            .as_deref()
-            .is_some_and(|needle| !raw_frame_matches(&frame, needle))
-        {
+        let frame = raw_frame_from_row(row, keys, &directory)?;
+        if !parsed.matches(&frame) {
             continue;
         }
         out.push(frame);
@@ -4111,6 +4770,112 @@ fn raw_frames(
             break;
         }
     }
+    Ok(out)
+}
+
+/// MeshCore packets, newest first, each listed once with every copy heard.
+///
+/// A flood reaches a gateway several times over different paths, and every
+/// copy is stored. Copies share their packet hash; the first one heard stands
+/// for the packet and all of them are listed as its receptions.
+fn meshcore_packets(
+    connection: &Connection,
+    filter: &RawFilter,
+    limit: usize,
+    keys: &MeshCoreKeys,
+) -> Result<Vec<RawFrame>> {
+    let limit = limit.clamp(1, 500);
+    let parsed = ParsedFilter::new(filter);
+    // Packets are heard about three times on average; read enough frames to
+    // fill the page, or much further back when a parsed filter thins it out.
+    let scan = if parsed.active() {
+        RAW_FILTER_SCAN
+    } else {
+        (limit as i64 * 16).min(RAW_FILTER_SCAN)
+    };
+    let directory = MeshCoreDirectory::load(connection)?;
+
+    // Packets in the order their newest copy arrived.
+    let mut candidates: Vec<(i64, Option<Vec<u8>>)> = Vec::new();
+    {
+        let mut statement = connection.prepare(&format!(
+            "SELECT id, packet_hash FROM raw_frames
+             WHERE {RAW_COLUMN_FILTERS}
+             ORDER BY id DESC LIMIT ?2"
+        ))?;
+        let mut rows = statement.query(params![
+            1,
+            scan,
+            filter.payload_type,
+            filter.route_type,
+            filter.channel_hash,
+            parsed.decrypted.is_some(),
+            parsed.region.is_some(),
+            filter.path_hash_size,
+        ])?;
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let hash: Option<Vec<u8>> = row.get(1)?;
+            if hash.as_ref().is_some_and(|hash| !seen.insert(hash.clone())) {
+                continue;
+            }
+            candidates.push((row.get(0)?, hash));
+        }
+    }
+
+    let mut copies = connection.prepare_cached(&format!(
+        "SELECT {RAW_FRAME_COLUMNS} FROM raw_frames
+         WHERE kind = 1 AND packet_hash = ?1 ORDER BY id LIMIT ?2"
+    ))?;
+    let mut single = connection.prepare_cached(&format!(
+        "SELECT {RAW_FRAME_COLUMNS} FROM raw_frames WHERE id = ?1"
+    ))?;
+    let mut out: Vec<RawFrame> = Vec::new();
+    for (id, hash) in candidates {
+        let mut frames = Vec::new();
+        match &hash {
+            Some(hash) => {
+                let mut rows = copies.query(params![hash, MAX_PACKET_COPIES])?;
+                while let Some(row) = rows.next()? {
+                    frames.push(raw_frame_from_row(row, keys, &directory)?);
+                }
+            }
+            None => {
+                let mut rows = single.query(params![id])?;
+                while let Some(row) = rows.next()? {
+                    frames.push(raw_frame_from_row(row, keys, &directory)?);
+                }
+            }
+        }
+        let Some(mut packet) = (!frames.is_empty()).then(|| frames.remove(0)) else {
+            continue;
+        };
+        let mut gateways: HashSet<i64> = HashSet::from([packet.gateway]);
+        packet.receptions.push(frame_reception(&packet));
+        for copy in &frames {
+            gateways.insert(copy.gateway);
+            packet.receptions.push(frame_reception(copy));
+            packet.best_snr = match (packet.best_snr, copy.rx_snr) {
+                (Some(best), Some(snr)) => Some(best.max(snr)),
+                (best, snr) => best.or(snr),
+            };
+            packet.best_rssi = match (packet.best_rssi, copy.rx_rssi) {
+                (Some(best), Some(rssi)) => Some(best.max(rssi)),
+                (best, rssi) => best.or(rssi),
+            };
+        }
+        packet.reception_count = packet.receptions.len() as i64;
+        packet.gateway_count = gateways.len() as i64;
+        if !parsed.matches(&packet) {
+            continue;
+        }
+        out.push(packet);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    // Newest first by when each packet was first heard.
+    out.sort_by_key(|packet| std::cmp::Reverse(packet.id));
     Ok(out)
 }
 
@@ -4248,11 +5013,16 @@ pub struct CountBucket {
 pub struct ChannelCount {
     pub channel: i64,
     pub name: String,
+    /// Channel name, or `#index` for an unnamed one (see `/api/channel-nodes`).
+    pub key: String,
     pub count: i64,
     pub bytes: i64,
     pub packets_per_hour: f64,
     pub bytes_per_hour: f64,
     pub percent: f64,
+    /// Distinct senders on the channel.
+    pub node_count: i64,
+    /// Not filled in by the stats query; see [`Database::query_channel_nodes`].
     pub nodes: Vec<ChannelNodeCount>,
 }
 
@@ -4313,6 +5083,10 @@ pub struct Message {
     /// Every time the message was heard as a MeshCore frame, oldest first,
     /// with the path each copy took. Also set on a bridged Meshtastic copy.
     pub meshcore_receptions: Vec<MeshCoreReception>,
+    /// Scope code of a region-scoped MeshCore message.
+    pub region_code: Option<i64>,
+    /// The configured region whose key produces `region_code`.
+    pub region: Option<String>,
 }
 
 /// One MeshCore frame carrying a chat message.
@@ -4641,6 +5415,131 @@ pub struct RawFrame {
     /// Position carried by an advert, in degrees, exactly as sent.
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
+    /// MeshCore packet identity shared by every copy (hex).
+    pub packet_hash: Option<String>,
+    /// The node that transmitted this copy, when the frame tells.
+    pub last_hop: Option<LastHopMatch>,
+    /// Every copy heard, oldest first (grouped MeshCore listing only).
+    pub receptions: Vec<FrameReception>,
+    pub reception_count: i64,
+    pub gateway_count: i64,
+    pub best_snr: Option<f64>,
+    pub best_rssi: Option<i64>,
+}
+
+/// The node a MeshCore copy was heard from.
+#[derive(Debug, Clone, Serialize)]
+pub struct LastHopMatch {
+    pub node: HashMatch,
+    /// `repeater` (last hop of the path) or `sender` (heard with no repeater).
+    pub via: &'static str,
+}
+
+/// One copy of a MeshCore packet.
+#[derive(Debug, Clone, Serialize)]
+pub struct FrameReception {
+    pub id: i64,
+    pub received_at: i64,
+    pub gateway_id: String,
+    pub source: String,
+    pub rx_snr: Option<f64>,
+    pub rx_rssi: Option<i64>,
+    pub frequency_error: Option<f64>,
+    pub route_name: Option<String>,
+    pub path_hash_size: Option<i64>,
+    pub path: Vec<HashMatch>,
+    pub trace: Vec<TraceHop>,
+    pub last_hop: Option<LastHopMatch>,
+}
+
+/// A MeshCore TRACE packet or node discovery round.
+#[derive(Debug, Clone, Serialize)]
+pub struct MeshCoreTraceEntry {
+    /// `trace` or `discover`.
+    pub kind: &'static str,
+    pub tag: String,
+    pub first_heard: i64,
+    pub last_heard: i64,
+    /// Requested route of a trace.
+    pub route: Vec<HashMatch>,
+    /// Bytes per route hash of a trace.
+    pub hash_width: Option<i64>,
+    /// Every copy of a trace heard, oldest first.
+    pub copies: Vec<TraceCopy>,
+    /// Discovery requests heard (normally one).
+    pub requests: Vec<DiscoverRequest>,
+    /// Discovery answers heard, oldest first.
+    pub responses: Vec<DiscoverResponse>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TraceCopy {
+    pub received_at: i64,
+    pub gateway_id: String,
+    pub rx_snr: Option<f64>,
+    pub rx_rssi: Option<i64>,
+    /// SNR in dB each hop measured so far, in route order.
+    pub snrs: Vec<f64>,
+    pub last_hop: Option<LastHopMatch>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoverRequest {
+    pub received_at: i64,
+    pub gateway_id: String,
+    pub rx_snr: Option<f64>,
+    pub rx_rssi: Option<i64>,
+    /// Node types asked for, as a bit set (`1 << type`).
+    pub filter: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoverResponse {
+    pub received_at: i64,
+    pub gateway_id: String,
+    pub rx_snr: Option<f64>,
+    pub rx_rssi: Option<i64>,
+    /// The answering node, matched by its public key.
+    pub node: Option<HashMatch>,
+    pub node_type: Option<i64>,
+    /// SNR in dB at which the answering node heard the request.
+    pub snr_at_node: Option<f64>,
+    /// The answer carried only an 8-byte key prefix.
+    pub prefix_only: bool,
+}
+
+/// Last hops one gateway hears MeshCore frames from.
+#[derive(Debug, Clone, Serialize)]
+pub struct MeshCoreRelayStats {
+    /// Frames examined (the gateway's newest).
+    pub frames: i64,
+    /// Frames whose last hop the frame does not tell.
+    pub unattributed: i64,
+    /// Receive time of the oldest frame examined.
+    pub since: Option<i64>,
+    pub relays: Vec<MeshCoreRelay>,
+    pub series: Vec<MeshCoreRelaySample>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MeshCoreRelay {
+    pub key: String,
+    /// `repeater` or `sender` (heard with no repeater in between).
+    pub via: &'static str,
+    pub node: HashMatch,
+    pub frames: i64,
+    pub rssi: MetricStats,
+    pub snr: MetricStats,
+    pub frequency_error: MetricStats,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MeshCoreRelaySample {
+    pub key: String,
+    pub received_at: i64,
+    pub rx_rssi: Option<f64>,
+    pub rx_snr: Option<f64>,
+    pub rx_frequency_error: Option<f64>,
 }
 
 /// A short node hash and the known nodes it could belong to.
@@ -4796,8 +5695,9 @@ mod tests {
         assert!(stats.bytes_per_hour > 0.0);
         assert_eq!(stats.channels[0].bytes, 5);
         assert_eq!(stats.channels[0].percent, 100.0);
-        assert_eq!(stats.channels[0].nodes[0].name, "Alice");
-        assert_eq!(stats.channels[0].nodes[0].percent, 100.0);
+        let nodes = db.query_channel_nodes(&stats.channels[0].key).unwrap();
+        assert_eq!(nodes[0].name, "Alice");
+        assert_eq!(nodes[0].percent, 100.0);
         assert_eq!(stats.top_nodes[0].percent, 100.0);
         assert_eq!(stats.channel_list[0].name, "LongFast");
 
@@ -5238,11 +6138,16 @@ mod tests {
         assert_eq!(stats.channels[0].channel, 0);
         assert_eq!(stats.channels[0].count, 2);
         assert_eq!(stats.channels[0].bytes, 3);
-        assert_eq!(stats.channels[0].nodes.len(), 2);
-        assert_eq!(stats.channels[0].nodes[1].count, 1);
+        assert_eq!(stats.channels[0].node_count, 2);
+        assert_eq!(stats.channels[0].key, "#0");
+        let first = db.query_channel_nodes(&stats.channels[0].key).unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[1].count, 1);
+        assert_eq!(first[0].percent, 50.0);
         assert_eq!(stats.channels[1].channel, 1);
-        assert_eq!(stats.channels[1].nodes[0].num, 44);
-        assert_eq!(stats.channels[1].nodes[0].percent, 100.0);
+        let second = db.query_channel_nodes(&stats.channels[1].key).unwrap();
+        assert_eq!(second[0].num, 44);
+        assert_eq!(second[0].percent, 100.0);
     }
 
     #[test]
@@ -5289,7 +6194,9 @@ mod tests {
         assert_eq!(stats.totals.packets, 1);
         assert_eq!(stats.totals.messages, 1);
         assert_eq!(stats.totals.bytes, 4);
-        assert_eq!(stats.channels[0].nodes[0].count, 1);
+        assert_eq!(stats.channels[0].node_count, 1);
+        let nodes = db.query_channel_nodes(&stats.channels[0].key).unwrap();
+        assert_eq!(nodes[0].count, 1);
         let transports: Vec<(String, i64)> = stats
             .transports
             .iter()
@@ -5665,6 +6572,168 @@ mod tests {
     }
 
     #[test]
+    fn meshcore_copies_group_into_packets_with_last_hops() {
+        use muxtastic_core::meshcore::{MeshCoreChannel, MeshCoreKeys, MeshCoreRegion};
+
+        let keys = MeshCoreKeys::new(Vec::new(), vec![MeshCoreRegion::named("es")]);
+        let (db, _rx) = Database::open_with_keys(":memory:", Vec::new(), keys).unwrap();
+        db.apply(meshcore_raw(meshcore_advert([0x20, 0x0f], 2, "Rep One")))
+            .unwrap();
+        db.apply(meshcore_raw(meshcore_advert([0x30, 0x0a], 2, "Rep Two")))
+            .unwrap();
+
+        // One region-scoped Public message heard three times: straight from
+        // the sender, via Rep One, and via Rep One then Rep Two.
+        let mut plain = 1_700_000_123u32.to_le_bytes().to_vec();
+        plain.push(0);
+        plain.extend_from_slice(b"Ana: hola");
+        let payload = MeshCoreChannel::public().seal(&plain);
+        let code = MeshCoreRegion::named("es").transport_code(5, &payload);
+        let copy = |path: &[u8]| {
+            let mut frame = vec![5 << 2];
+            frame.extend_from_slice(&code.to_le_bytes());
+            frame.extend_from_slice(&[0, 0]);
+            frame.push(path.len() as u8);
+            frame.extend_from_slice(path);
+            frame.extend_from_slice(&payload);
+            meshcore_raw(frame)
+        };
+        db.apply(copy(&[])).unwrap();
+        db.apply(copy(&[0x20])).unwrap();
+        db.apply(copy(&[0x20, 0x30])).unwrap();
+
+        // A discovery round answered by Rep One, and a trace past Rep One.
+        let mut request = vec![(11 << 2) | 2, 0x00, 0x80, 0x04];
+        request.extend_from_slice(&9u32.to_le_bytes());
+        db.apply(meshcore_raw(request)).unwrap();
+        let mut response = vec![(11 << 2) | 2, 0x00, 0x92, 20];
+        response.extend_from_slice(&9u32.to_le_bytes());
+        let mut rep_one = [0x55u8; 32];
+        rep_one[..2].copy_from_slice(&[0x20, 0x0f]);
+        response.extend_from_slice(&rep_one);
+        db.apply(meshcore_raw(response)).unwrap();
+        let mut trace = vec![(9 << 2) | 2, 0x01, 48];
+        trace.extend_from_slice(&7u32.to_le_bytes());
+        trace.extend_from_slice(&0u32.to_le_bytes());
+        trace.push(0x00);
+        trace.extend_from_slice(&[0x20, 0x30]);
+        db.apply(meshcore_raw(trace)).unwrap();
+
+        assert_eq!(db.query_raw_frames(Some(1), 50).unwrap().len(), 8);
+        let grouped = db
+            .query_raw_frames_filtered(
+                &RawFilter {
+                    kind: Some(1),
+                    group: true,
+                    ..RawFilter::default()
+                },
+                50,
+            )
+            .unwrap();
+        assert_eq!(grouped.len(), 6);
+        let message = grouped
+            .iter()
+            .find(|packet| packet.payload_type == Some(5))
+            .unwrap();
+        assert_eq!(message.reception_count, 3);
+        assert_eq!(message.gateway_count, 1);
+        assert_eq!(message.region.as_deref(), Some("#es"));
+        assert!(message.decrypted);
+        let last_hops: Vec<Option<(&str, Vec<String>)>> = message
+            .receptions
+            .iter()
+            .map(|copy| {
+                copy.last_hop
+                    .as_ref()
+                    .map(|hop| (hop.via, hop.node.names.clone()))
+            })
+            .collect();
+        assert_eq!(
+            last_hops,
+            [
+                None,
+                Some(("repeater", vec!["Rep One".to_owned()])),
+                Some(("repeater", vec!["Rep Two".to_owned()])),
+            ]
+        );
+
+        // Filtering by path hash size and by text still sees the copies.
+        let by_size = |size: i64| {
+            db.query_raw_frames_filtered(
+                &RawFilter {
+                    kind: Some(1),
+                    group: true,
+                    path_hash_size: Some(size),
+                    ..RawFilter::default()
+                },
+                50,
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!(by_size(1), 5);
+        assert_eq!(by_size(2), 0);
+        let found = db
+            .query_raw_frames_filtered(
+                &RawFilter {
+                    kind: Some(1),
+                    group: true,
+                    search: Some("rep two".to_owned()),
+                    ..RawFilter::default()
+                },
+                50,
+            )
+            .unwrap();
+        assert!(found.iter().any(|packet| packet.payload_type == Some(5)));
+
+        // Chat: the MeshCore message carries its region; network filters.
+        let meshcore = db.query_messages_on(None, Some("meshcore"), 10).unwrap();
+        assert_eq!(meshcore.len(), 1);
+        assert_eq!(meshcore[0].region.as_deref(), Some("#es"));
+        assert!(db
+            .query_messages_on(None, Some("meshtastic"), 10)
+            .unwrap()
+            .is_empty());
+
+        // Traces: the discovery round and the trace.
+        let traces = db.query_meshcore_traces(10).unwrap();
+        assert_eq!(traces.len(), 2);
+        let round = traces.iter().find(|entry| entry.kind == "discover").unwrap();
+        assert_eq!(round.requests.len(), 1);
+        assert_eq!(round.responses.len(), 1);
+        assert_eq!(round.responses[0].node.as_ref().unwrap().names, ["Rep One"]);
+        assert_eq!(round.responses[0].snr_at_node, Some(5.0));
+        let traced = traces.iter().find(|entry| entry.kind == "trace").unwrap();
+        assert_eq!(traced.route.len(), 2);
+        assert_eq!(traced.copies[0].snrs, [12.0]);
+
+        // Last hops seen by the gateway: Rep One relayed the message once and
+        // the trace once; it was heard directly for its advert and answer.
+        let relays = db.query_meshcore_relays(0x1122_3344, 10).unwrap();
+        assert_eq!(relays.frames, 8);
+        // Group text straight from the sender, and the discovery request.
+        assert_eq!(relays.unattributed, 2);
+        let count = |via: &str, name: &str| {
+            relays
+                .relays
+                .iter()
+                .find(|relay| relay.via == via && relay.node.names == [name])
+                .map(|relay| relay.frames)
+        };
+        assert_eq!(count("repeater", "Rep One"), Some(2));
+        assert_eq!(count("repeater", "Rep Two"), Some(1));
+        assert_eq!(count("sender", "Rep One"), Some(2));
+        assert_eq!(count("sender", "Rep Two"), Some(1));
+        assert_eq!(db.query_meshcore_gateways().unwrap(), ["!11223344"]);
+
+        let stats = db.query_jraw_stats(1).unwrap();
+        let packets = stats.cards.iter().find(|card| card.label == "Packets").unwrap();
+        assert_eq!(packets.value, 6.0);
+        let regions = stats.tables.iter().find(|table| table.title == "Regions").unwrap();
+        assert!(regions.rows.iter().any(|row| row.label == "#es" && row.count == 1));
+    }
+
+    #[test]
     fn meshcore_group_text_appears_in_chat_and_stats() {
         use muxtastic_core::meshcore::{MeshCoreChannel, MeshCoreKeys};
 
@@ -5897,7 +6966,7 @@ PRAGMA user_version = 1;
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
         let packets: i64 = connection
             .query_row("SELECT COUNT(*) FROM packets", [], |row| row.get(0))
             .unwrap();

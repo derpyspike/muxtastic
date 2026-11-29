@@ -189,7 +189,7 @@ cargo fmt --all --check
 
 ## Releases
 
-Push a tag that matches the Cargo version (`v0.2.0` for `0.2.0`), then run
+Push a tag that matches the Cargo version (`v0.3.0` for `0.3.0`), then run
 **Actions → Release → Run workflow** with that tag. The workflow checks out the
 tag, refuses a tag/version mismatch, runs the tests, and builds Linux x86_64,
 ARM64 and ARMv7 archives with checksums via [`.github/workflows/release.yml`](.github/workflows/release.yml).

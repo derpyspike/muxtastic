@@ -234,10 +234,16 @@ file = ""
         .expect("channel stats");
     assert!(!channel_stats.is_empty());
     assert!(channel_stats[0]["bytes"].as_i64().unwrap_or(0) > 0);
-    assert!(!channel_stats[0]["nodes"]
-        .as_array()
-        .expect("channel nodes")
-        .is_empty());
+    assert!(channel_stats[0]["node_count"].as_i64().unwrap_or(0) > 0);
+    // The per-channel sender list is its own request.
+    let key = channel_stats[0]["key"].as_str().expect("channel key");
+    let key = key.replace('#', "%23").replace(' ', "%20");
+    let channel_nodes: Value = serde_json::from_str(
+        &http_get(web_port, &format!("/api/channel-nodes?key={key}"))
+            .expect("channel nodes request"),
+    )
+    .expect("channel nodes json");
+    assert!(!channel_nodes.as_array().expect("channel nodes").is_empty());
 
     let node_names: Value =
         serde_json::from_str(&http_get(web_port, "/api/node-names").expect("node names request"))

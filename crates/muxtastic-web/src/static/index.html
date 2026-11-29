@@ -111,6 +111,11 @@
 
     <section id="tab-chat" class="panel">
       <div class="toolbar">
+        <select id="chat-network" aria-label="Network">
+          <option value="">All networks</option>
+          <option value="meshtastic">Meshtastic</option>
+          <option value="meshcore">MeshCore</option>
+        </select>
         <label>Channel
           <select id="chat-channel"><option value="">All channels</option></select>
         </label>
@@ -210,6 +215,7 @@
         </select>
         <select id="jraw-region" hidden aria-label="Region"><option value="">Any region or none</option></select>
         <select id="jraw-route" hidden aria-label="Route"><option value="">All routes</option></select>
+        <select id="jraw-hash-size" hidden aria-label="Path hash size"><option value="">Any path hash size</option></select>
         <input id="jraw-search" type="search" hidden placeholder="Search text, names, hashes…">
         <button id="packet-refresh" class="button">Refresh</button>
         <span class="muted" id="packet-count"></span>
@@ -259,6 +265,10 @@
     </section>
 
     <section id="tab-traces" class="panel">
+      <div class="subtabs" id="traces-family" role="tablist" aria-label="Network">
+        <button type="button" data-family="mt" class="active" role="tab" aria-selected="true">Meshtastic</button>
+        <button type="button" data-family="mc" role="tab" aria-selected="false">MeshCore</button>
+      </div>
       <div class="toolbar">
         <button id="traces-refresh" class="button">Refresh</button>
         <span class="muted" id="traces-count"></span>

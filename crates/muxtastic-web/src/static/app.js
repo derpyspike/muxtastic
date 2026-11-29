@@ -32,6 +32,11 @@ const state = {
   jrawDecrypted: "",
   jrawRegion: "",
   jrawSearch: "",
+  jrawHashSize: "",
+  chatNetwork: "",
+  tracesFamily: "mt",
+  /** Gateways (`!xxxxxxxx`) with stored MeshCore frames. */
+  meshCoreGateways: [],
   jrawNodes: [],
   jrawSort: "last_heard",
   jrawSortDir: "desc",
@@ -94,12 +99,24 @@ const renderSignatures = new Map();
  * this target last rendered. Keeps text selection, focus and open elements
  * alive across polls that returned nothing new.
  */
+/** Data object and extra key each list was last rendered from. */
+const renderedFrom = new Map();
+
 function renderIfChanged(key, data, extra, render) {
+  // An unchanged API response comes back as the very same object (see
+  // getJson), so most polls stop here without serialising anything.
+  const previous = renderedFrom.get(key);
+  if (previous && previous.data === data && previous.extra === extra) return false;
   const signature = `${extra}\u0000${JSON.stringify(data)}`;
-  if (renderSignatures.get(key) === signature) return false;
+  if (renderSignatures.get(key) === signature) {
+    renderedFrom.set(key, { data, extra });
+    return false;
+  }
   renderSignatures.delete(key);
+  renderedFrom.delete(key);
   render();
   renderSignatures.set(key, signature);
+  renderedFrom.set(key, { data, extra });
   return true;
 }
 
@@ -129,6 +146,25 @@ function fmtHourly(value) {
 function fmtTime(seconds) {
   if (!seconds) return "—";
   return new Date(Number(seconds) * 1000).toLocaleString();
+}
+
+/**
+ * Compact local clock time: `HH:MM:SS` for today, with the date in front
+ * (`YYYY-MM-DD HH:MM:SS`) for any other day.
+ */
+function fmtClock(seconds) {
+  if (!seconds) return "—";
+  const value = Number(seconds);
+  if (!Number.isFinite(value)) return "invalid time";
+  const date = new Date(value * 1000);
+  if (Number.isNaN(date.getTime())) return "invalid time";
+  const two = (number) => String(number).padStart(2, "0");
+  const time = `${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`;
+  const now = new Date();
+  const today = date.getFullYear() === now.getFullYear()
+    && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
+  if (today) return time;
+  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())} ${time}`;
 }
 
 function fmtDuration(seconds) {
@@ -167,12 +203,14 @@ function fmtAgo(seconds) {
 function updateTimeElement(node) {
   const raw = node.dataset.ago;
   const seconds = raw === "" ? 0 : Number(raw);
-  const text = fmtAgo(seconds);
+  const clock = node.dataset.clock === "1";
+  const text = clock ? fmtClock(seconds) : fmtAgo(seconds);
   if (node.textContent !== text) node.textContent = text;
   const problem = seconds ? timeProblem(seconds) : null;
   node.classList.toggle("bad-value", Boolean(problem));
   const suffix = node.dataset.titleSuffix || "";
-  const title = `${fmtTime(seconds)}${problem ? ` · timestamp ${problem}` : ""}${suffix}`;
+  const ago = clock && seconds ? ` · ${fmtAgo(seconds)}` : "";
+  const title = `${fmtTime(seconds)}${ago}${problem ? ` · timestamp ${problem}` : ""}${suffix}`;
   if (node.title !== title) node.title = title;
 }
 
@@ -183,6 +221,20 @@ function updateTimeElement(node) {
 function timeElement(tag, className, seconds, titleSuffix = "") {
   const node = element(tag, className);
   node.dataset.ago = seconds == null ? "" : String(seconds);
+  if (titleSuffix) node.dataset.titleSuffix = titleSuffix;
+  updateTimeElement(node);
+  return node;
+}
+
+/**
+ * Clock-time element for the packet lists: shows when it happened rather than
+ * how long ago, keeps the relative time in the tooltip, and flags suspect
+ * timestamps in red like `timeElement`.
+ */
+function clockElement(tag, className, seconds, titleSuffix = "") {
+  const node = element(tag, className);
+  node.dataset.ago = seconds == null ? "" : String(seconds);
+  node.dataset.clock = "1";
   if (titleSuffix) node.dataset.titleSuffix = titleSuffix;
   updateTimeElement(node);
   return node;
@@ -339,6 +391,10 @@ function relayId(value) {
  * Fetch JSON with a hard timeout. `signal` (optional) cancels the request from
  * outside; a cancelled request rejects with an AbortError.
  */
+/** url -> { etag, data } of the latest JSON response. */
+const jsonCache = new Map();
+const JSON_CACHE_ENTRIES = 40;
+
 async function getJson(url, signal) {
   const controller = new AbortController();
   let timedOut = false;
@@ -352,9 +408,26 @@ async function getJson(url, signal) {
     else signal.addEventListener("abort", onAbort, { once: true });
   }
   try {
-    const response = await fetch(url, { cache: "no-store", signal: controller.signal });
+    // The server tags API responses; an unchanged one is answered with 304
+    // and the parsed object from last time is returned as is.
+    const cached = jsonCache.get(url);
+    const headers = cached ? { "If-None-Match": cached.etag } : {};
+    const response = await fetch(url, { cache: "no-store", headers, signal: controller.signal });
+    if (response.status === 304 && cached) {
+      jsonCache.delete(url);
+      jsonCache.set(url, cached);
+      return cached.data;
+    }
     if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
-    return await response.json();
+    const data = await response.json();
+    const etag = response.headers.get("ETag");
+    jsonCache.delete(url);
+    if (etag) {
+      jsonCache.set(url, { etag, data });
+      // Oldest first: keep the cache to the most recent URLs.
+      while (jsonCache.size > JSON_CACHE_ENTRIES) jsonCache.delete(jsonCache.keys().next().value);
+    }
+    return data;
   } catch (error) {
     if (timedOut) throw new Error(`request timed out after ${FETCH_TIMEOUT_MS / 1000}s`);
     throw error;
@@ -778,33 +851,55 @@ function renderChannels(channels) {
     card.appendChild(head);
 
     const details = document.createElement("details");
-    details.appendChild(element("summary", "", `Nodes (${channel.nodes.length})`));
-    if (!channel.nodes.length) {
-      details.appendChild(empty("No node traffic in this channel."));
-    } else {
-      const table = element("table");
-      const thead = document.createElement("thead");
-      const headRow = document.createElement("tr");
-      for (const [label, className] of [["Node", ""], ["Packets", "num"], ["%", "num"], ["Bytes", "num"]]) {
-        headRow.appendChild(element("th", className, label));
+    const nodeCount = channel.node_count ?? channel.nodes.length;
+    details.appendChild(element("summary", "", `Nodes (${fmtNum(nodeCount)})`));
+    const nodeBody = element("div");
+    details.appendChild(nodeBody);
+    // The breakdown is fetched when the channel is opened.
+    let nodesLoaded = false;
+    details.addEventListener("toggle", async () => {
+      if (!details.open || nodesLoaded) return;
+      nodesLoaded = true;
+      nodeBody.appendChild(empty("loading…"));
+      try {
+        const nodes = await getJson(`/api/channel-nodes?key=${encodeURIComponent(channel.key)}`);
+        nodeBody.innerHTML = "";
+        renderChannelNodes(nodeBody, nodes);
+      } catch (error) {
+        nodesLoaded = false;
+        nodeBody.innerHTML = "";
+        nodeBody.appendChild(empty(`could not load nodes: ${error.message}`));
       }
-      thead.appendChild(headRow);
-      table.appendChild(thead);
-      const tbody = document.createElement("tbody");
-      for (const node of channel.nodes) {
-        const row = document.createElement("tr");
-        row.appendChild(element("td", "", node.name || shortId(node.num)));
-        row.appendChild(element("td", "num", fmtNum(node.count)));
-        row.appendChild(element("td", "num", fmtPercent(node.percent)));
-        row.appendChild(element("td", "num", fmtBytes(node.bytes)));
-        tbody.appendChild(row);
-      }
-      table.appendChild(tbody);
-      details.appendChild(table);
-    }
+    });
     card.appendChild(details);
     list.appendChild(card);
   }
+}
+
+function renderChannelNodes(container, nodes) {
+  if (!nodes.length) {
+    container.appendChild(empty("No node traffic in this channel."));
+    return;
+  }
+  const table = element("table");
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const [label, className] of [["Node", ""], ["Packets", "num"], ["%", "num"], ["Bytes", "num"]]) {
+    headRow.appendChild(element("th", className, label));
+  }
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  for (const node of nodes) {
+    const row = document.createElement("tr");
+    row.appendChild(element("td", "", node.name || shortId(node.num)));
+    row.appendChild(element("td", "num", fmtNum(node.count)));
+    row.appendChild(element("td", "num", fmtPercent(node.percent)));
+    row.appendChild(element("td", "num", fmtBytes(node.bytes)));
+    tbody.appendChild(row);
+  }
+  table.appendChild(tbody);
+  container.appendChild(table);
 }
 
 function traceSnr(value) {
@@ -953,9 +1048,144 @@ async function loadNodeNames(run) {
 }
 
 async function loadTraces(run) {
+  if (state.tracesFamily === "mc") {
+    const entries = await fetchJson(run, "/api/meshcore-traces?limit=200");
+    renderIfChanged("traces", entries, "mc", () => renderMeshCoreTraces(entries));
+    return;
+  }
   await loadNodeNames(run);
   const traces = await fetchJson(run, "/api/traceroutes?limit=200");
-  renderIfChanged("traces", traces, String(state.nodeNamesVersion), () => renderTraces(traces));
+  renderIfChanged("traces", traces, `mt|${state.nodeNamesVersion}`, () => renderTraces(traces));
+}
+
+/** A MeshCore trace route as boxes, with the SNR each reached hop measured. */
+function renderMeshCoreTraceGraph(container, entry, snrs) {
+  const block = element("div");
+  block.appendChild(element("div", "trace-graph-title", `Route · ${snrs.length} of ${entry.route.length} hops reached`));
+  const graph = element("div", "trace-graph");
+  const origin = element("div", "trace-node start", "origin");
+  origin.title = "a TRACE does not name the node that sent it";
+  graph.appendChild(origin);
+  entry.route.forEach((hop, index) => {
+    const reached = index < snrs.length;
+    const link = element("div", "trace-link");
+    link.appendChild(element("span", "arrow", "→"));
+    link.appendChild(element("span", "", reached ? fmtSnr(snrs[index]) : "not yet"));
+    if (reached) link.title = `SNR at which ${hop.names[0] || hop.hash} heard the previous hop`;
+    graph.appendChild(link);
+    const classes = ["trace-node"];
+    if (index === entry.route.length - 1) classes.push("end");
+    if (!reached) classes.push("pending");
+    if (!hop.candidates) classes.push("unknown");
+    const box = element("div", classes.join(" "));
+    box.appendChild(hashMatchElement(hop));
+    graph.appendChild(box);
+  });
+  block.appendChild(graph);
+  container.appendChild(block);
+}
+
+function meshCoreCopyLine(copy, extra) {
+  const line = element("div", "chat-path");
+  line.appendChild(clockElement("span", "muted", copy.received_at));
+  const gateway = element("span", "muted", ` · ${gatewayLabel(copy.gateway_id)} · SNR ${fmtSnr(copy.rx_snr)} · RSSI ${fmtRssi(copy.rx_rssi)}`);
+  gateway.title = copy.gateway_id;
+  line.appendChild(gateway);
+  if (extra) {
+    line.appendChild(textNode(" · "));
+    line.appendChild(extra);
+  }
+  return line;
+}
+
+function renderMeshCoreTraces(entries) {
+  const list = $("traces-list");
+  list.innerHTML = "";
+  const traces = entries.filter((entry) => entry.kind === "trace").length;
+  $("traces-count").textContent = `${traces} traces · ${entries.length - traces} discovery rounds`;
+  if (!entries.length) {
+    list.appendChild(empty("No MeshCore TRACE or node discovery frames heard yet."));
+    return;
+  }
+  for (const entry of entries) {
+    const details = document.createElement("details");
+    details.className = "trace";
+    const summary = element("summary");
+    if (entry.kind === "trace") {
+      // The copy that got furthest shows how far the trace went.
+      const furthest = entry.copies.reduce((best, copy) => (copy.snrs.length > best.snrs.length ? copy : best), entry.copies[0]);
+      const names = entry.route.map((hop) => hop.names[0] || hop.hash).join(" → ");
+      summary.appendChild(element("b", "", `Trace ${names || "(empty route)"}`));
+      const reached = furthest.snrs.length;
+      const progress = element("span", reached >= entry.route.length ? "" : "muted", `${reached}/${entry.route.length} hops`);
+      progress.title = reached >= entry.route.length ? "the trace reached the end of its route" : "hops reached by the furthest copy heard";
+      summary.appendChild(progress);
+      summary.appendChild(element("span", "", `heard ${entry.copies.length}×`));
+      summary.appendChild(element("span", "mono", `#${entry.tag}`));
+      summary.appendChild(timeElement("span", "", entry.last_heard));
+      details.appendChild(summary);
+      const body = element("div", "trace-graphs");
+      renderMeshCoreTraceGraph(body, entry, furthest.snrs);
+      const copies = element("div");
+      copies.appendChild(element("div", "trace-graph-title", "Copies heard"));
+      for (const copy of entry.copies) {
+        const hops = element("span", "");
+        hops.appendChild(textNode(`${copy.snrs.length} hop${copy.snrs.length === 1 ? "" : "s"} · from `));
+        hops.appendChild(lastHopElement(copy.last_hop));
+        copies.appendChild(meshCoreCopyLine(copy, hops));
+      }
+      body.appendChild(copies);
+      details.appendChild(body);
+    } else {
+      summary.appendChild(element("b", "", `Node discovery · ${entry.responses.length} answer${entry.responses.length === 1 ? "" : "s"}`));
+      const request = element("span", entry.requests.length ? "" : "muted", entry.requests.length ? "request heard" : "request not heard");
+      request.title = entry.requests.length
+        ? "the zero-hop request itself was heard"
+        : "only the answers were heard; the requester is out of range of our gateways";
+      summary.appendChild(request);
+      summary.appendChild(element("span", "mono", `#${entry.tag}`));
+      summary.appendChild(timeElement("span", "", entry.last_heard));
+      details.appendChild(summary);
+      const body = element("div", "trace-graphs");
+      if (entry.responses.length) {
+        const table = element("table", "detail-table");
+        const head = document.createElement("tr");
+        for (const [label, className] of [["Heard", ""], ["Answering node", ""], ["Type", ""], ["Heard requester at", "num"], ["We heard it at", "num"], ["RSSI", "num"], ["Gateway", ""]]) {
+          head.appendChild(element("th", className, label));
+        }
+        const thead = document.createElement("thead");
+        thead.appendChild(head);
+        table.appendChild(thead);
+        const tbody = document.createElement("tbody");
+        for (const answer of entry.responses) {
+          const row = document.createElement("tr");
+          row.appendChild(clockElement("td", "clock-time", answer.received_at));
+          const node = element("td");
+          if (answer.node) node.appendChild(hashMatchElement(answer.node));
+          else node.appendChild(element("span", "bad-value", "no key in answer"));
+          if (answer.prefix_only) node.appendChild(element("span", "muted", " (key prefix)"));
+          row.appendChild(node);
+          row.appendChild(element("td", "", meshCoreNodeTypeLabel(answer.node_type)));
+          row.appendChild(element("td", "num", fmtSnr(answer.snr_at_node)));
+          row.appendChild(element("td", "num", fmtSnr(answer.rx_snr)));
+          row.appendChild(element("td", "num", fmtRssi(answer.rx_rssi)));
+          const gateway = element("td", "", gatewayLabel(answer.gateway_id));
+          gateway.title = answer.gateway_id;
+          row.appendChild(gateway);
+          tbody.appendChild(row);
+        }
+        table.appendChild(tbody);
+        body.appendChild(table);
+      } else {
+        body.appendChild(element("div", "trace-empty", "No answers heard."));
+      }
+      for (const heard of entry.requests) {
+        body.appendChild(meshCoreCopyLine(heard, element("span", "", "request")));
+      }
+      details.appendChild(body);
+    }
+    list.appendChild(details);
+  }
 }
 
 function renderSources(sources) {
@@ -1044,13 +1274,37 @@ function renderSources(sources) {
             getJson(`/api/relay-series?receiver=${receiver}&limit=2000`).catch(() => []),
           ]);
           relayBody.innerHTML = "";
-          relayBody.appendChild(renderRelayStats(stats, directNodes, series));
+          relayBody.appendChild(renderRelayStats(stats, meshtasticRelays(directNodes), series));
         } catch (error) {
           relayBody.innerHTML = "";
           relayBody.appendChild(empty(`could not load relay stats: ${error.message}`));
         }
       });
       details.appendChild(relays);
+
+      if (state.meshCoreGateways.includes(source.receiver)) {
+        const lastHops = document.createElement("details");
+        lastHops.className = "source-direct";
+        lastHops.appendChild(element("summary", "", "MeshCore last hops"));
+        const lastHopBody = element("div");
+        lastHops.appendChild(lastHopBody);
+        let lastHopsLoaded = false;
+        lastHops.addEventListener("toggle", async () => {
+          if (!lastHops.open || lastHopsLoaded) return;
+          lastHopsLoaded = true;
+          lastHopBody.appendChild(empty("loading…"));
+          try {
+            const gateway = encodeURIComponent(source.receiver);
+            const data = await getJson(`/api/meshcore-relays?gateway=${gateway}&limit=100`);
+            lastHopBody.innerHTML = "";
+            lastHopBody.appendChild(renderMeshCoreRelays(data));
+          } catch (error) {
+            lastHopBody.innerHTML = "";
+            lastHopBody.appendChild(empty(`could not load MeshCore last hops: ${error.message}`));
+          }
+        });
+        details.appendChild(lastHops);
+      }
 
       const direct = document.createElement("details");
       direct.className = "source-direct";
@@ -1236,9 +1490,41 @@ function relayMatches(relay, directNodes) {
   return directNodes.filter((node) => (Number(node.num) & 0xff) === byte);
 }
 
-function relayLabel(relay, directNodes) {
-  const names = relayMatches(relay, directNodes).map(directNodeLabel);
-  return names.length ? `${relayId(relay.relay_node) || "0x00"} ${names.join(", ")}` : relayId(relay.relay_node) || "0x00";
+/**
+ * How a relay row is named and keyed. Meshtastic relays are the last byte of
+ * a node number; MeshCore last hops are path hashes (or the sender itself).
+ */
+function meshtasticRelays(directNodes) {
+  return {
+    title: "Relay",
+    countLabel: "Packets",
+    id: (relay) => relayId(relay.relay_node) || "0x00",
+    names: (relay) => relayMatches(relay, directNodes).map(directNodeLabel).join(", "),
+    count: (relay) => relay.packets,
+    key: (relay) => String(Number(relay.relay_node)),
+    sampleKey: (sample) => String(Number(sample.relay_node)),
+  };
+}
+
+function meshCoreRelays() {
+  return {
+    title: "Last hop",
+    countLabel: "Frames",
+    id: (relay) => relay.node.hash,
+    names: (relay) => {
+      const more = relay.node.candidates - relay.node.names.length;
+      const names = `${relay.node.names.join(" | ")}${more > 0 ? ` +${more}` : ""}`;
+      return relay.via === "sender" ? `${names || "unknown"} (sender, no repeater)` : names;
+    },
+    count: (relay) => relay.frames,
+    key: (relay) => relay.key,
+    sampleKey: (sample) => sample.key,
+  };
+}
+
+function relayLabel(relay, describe) {
+  const names = describe.names(relay);
+  return names ? `${describe.id(relay)} ${names}` : describe.id(relay);
 }
 
 function relayMetricValue(metric, relay, field) {
@@ -1246,12 +1532,12 @@ function relayMetricValue(metric, relay, field) {
   return stats && stats.count ? metric.format(stats[field]) : "—";
 }
 
-function renderRelayTable(stats, directNodes) {
+function renderRelayTable(stats, describe) {
   const table = element("table", "detail-table relay-table");
   const thead = document.createElement("thead");
   const head = document.createElement("tr");
   for (const [label, className] of [
-    ["Relay", ""], ["Packets", "num"], ["Metric", ""],
+    [describe.title, ""], [describe.countLabel, "num"], ["Metric", ""],
     ["Avg", "num"], ["Min", "num"], ["Max", "num"], ["σ", "num"],
   ]) {
     head.appendChild(element("th", className, label));
@@ -1265,17 +1551,11 @@ function renderRelayTable(stats, directNodes) {
       if (index === 0) {
         const relayCell = element("td");
         relayCell.rowSpan = RELAY_METRICS.length;
-        relayCell.appendChild(element("span", "mono", relayId(relay.relay_node) || "0x00"));
-        const matches = relayMatches(relay, directNodes).map(directNodeLabel);
-        relayCell.appendChild(
-          element(
-            "div",
-            matches.length ? "relay-candidates" : "relay-candidates muted",
-            matches.length ? matches.join(", ") : "unknown",
-          ),
-        );
+        relayCell.appendChild(element("span", "mono", describe.id(relay)));
+        const names = describe.names(relay);
+        relayCell.appendChild(element("div", names ? "relay-candidates" : "relay-candidates muted", names || "unknown"));
         row.appendChild(relayCell);
-        const packetCell = element("td", "num", fmtNum(relay.packets));
+        const packetCell = element("td", "num", fmtNum(describe.count(relay)));
         packetCell.rowSpan = RELAY_METRICS.length;
         row.appendChild(packetCell);
       }
@@ -1292,7 +1572,7 @@ function renderRelayTable(stats, directNodes) {
   return table;
 }
 
-function renderRelayChart(stats, metric, directNodes) {
+function renderRelayChart(stats, metric, describe) {
   const data = stats.filter((relay) => relay[metric.key] && relay[metric.key].count);
   if (!data.length) return null;
   let globalMin = Math.min(...data.map((relay) => Number(relay[metric.key].min)));
@@ -1323,8 +1603,8 @@ function renderRelayChart(stats, metric, directNodes) {
   for (const relay of data) {
     const statsForMetric = relay[metric.key];
     const row = element("div", "relay-chart-row");
-    const label = element("span", "relay-chart-label", relayLabel(relay, directNodes));
-    label.title = relayLabel(relay, directNodes);
+    const label = element("span", "relay-chart-label", relayLabel(relay, describe));
+    label.title = relayLabel(relay, describe);
     row.appendChild(label);
     const track = element("div", "relay-range-track");
     const minPct = Math.max(0, Math.min(100, ((Number(statsForMetric.min) - globalMin) / range) * 100));
@@ -1354,31 +1634,24 @@ function renderRelayChart(stats, metric, directNodes) {
   return block;
 }
 
-function renderRelayTimelines(series, stats, directNodes) {
+function renderRelayTimelines(series, stats, describe) {
   if (!series || !series.length) return null;
   const groups = new Map();
   for (const sample of series) {
-    const key = Number(sample.relay_node);
+    const key = describe.sampleKey(sample);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(sample);
   }
   if (!groups.size) return null;
   const wrap = element("div", "relay-timelines");
   wrap.appendChild(element("div", "relay-chart-title", "Relay timelines"));
-  const relayByByte = new Map(stats.map((relay) => [Number(relay.relay_node), relay]));
   for (const relay of stats) {
-    const samples = groups.get(Number(relay.relay_node));
+    const samples = groups.get(describe.key(relay));
     if (!samples || !samples.length) continue;
     samples.sort((left, right) => left.received_at - right.received_at);
     const details = document.createElement("details");
     details.className = "relay-timeline";
-    details.appendChild(
-      element(
-        "summary",
-        "",
-        `${relayLabel(relayByByte.get(Number(relay.relay_node)) || relay, directNodes)} · ${samples.length} samples`,
-      ),
-    );
+    details.appendChild(element("summary", "", `${relayLabel(relay, describe)} · ${samples.length} samples`));
     const metrics = SIGNAL_METRICS.map((metric) => ({ ...metric }));
     const svg = svgElement("svg", { class: "signal-chart", viewBox: "0 0 520 150" });
     metrics.forEach((metric, index) => {
@@ -1392,18 +1665,40 @@ function renderRelayTimelines(series, stats, directNodes) {
   return wrap;
 }
 
-function renderRelayStats(stats, directNodes, series) {
-  if (!stats.length) return empty("No relay observations for this source.");
+function renderRelayStats(stats, describe, series, emptyText = "No relay observations for this source.") {
+  if (!stats.length) return empty(emptyText);
   const wrap = element("div", "relay-stats");
-  wrap.appendChild(renderRelayTable(stats, directNodes));
+  wrap.appendChild(renderRelayTable(stats, describe));
   const charts = element("div", "relay-charts");
   for (const metric of RELAY_METRICS) {
-    const chart = renderRelayChart(stats, metric, directNodes);
+    const chart = renderRelayChart(stats, metric, describe);
     if (chart) charts.appendChild(chart);
   }
   if (charts.childElementCount) wrap.appendChild(charts);
-  const timelines = renderRelayTimelines(series, stats, directNodes);
+  const timelines = renderRelayTimelines(series, stats, describe);
   if (timelines) wrap.appendChild(timelines);
+  return wrap;
+}
+
+/** MeshCore last-hop statistics of one gateway. */
+function renderMeshCoreRelays(data) {
+  const wrap = element("div");
+  const since = data.since ? ` since ${fmtTime(data.since)}` : "";
+  const note = element(
+    "p",
+    "muted relay-note",
+    `Newest ${fmtNum(data.frames)} MeshCore frames${since}. The last hop is the final repeater of a flood path, or the sender when no repeater relayed it.`,
+  );
+  wrap.appendChild(note);
+  if (data.unattributed) {
+    const skipped = element(
+      "p",
+      "muted relay-note",
+      `${fmtNum(data.unattributed)} frames do not say who sent them last (direct routes drop each hop from their path; zero-hop group text carries no sender) and are not counted below.`,
+    );
+    wrap.appendChild(skipped);
+  }
+  wrap.appendChild(renderRelayStats(data.relays, meshCoreRelays(), data.series, "No MeshCore frames from this gateway."));
   return wrap;
 }
 
@@ -1492,6 +1787,12 @@ function renderMessages(messages) {
     }
     if (message.rx_coding_rate != null) {
       meta.appendChild(element("span", "", `CR ${Number(message.rx_coding_rate) + 4}`));
+    }
+    if (message.region_code != null) {
+      const region = element("span", "region-tag");
+      region.appendChild(textNode("region "));
+      region.appendChild(meshCoreRegionElement(message));
+      meta.appendChild(region);
     }
     if (meshCore) {
       // MeshCore has no hop limit: the path length is the number of hops used.
@@ -1698,7 +1999,7 @@ const PACKET_FILTER_IDS = [
 /** Filters shown for the MeshCore and Reticulum packet lists. */
 const JRAW_FILTER_IDS = ["jraw-payload", "jraw-route", "jraw-search"];
 /** Filters that only mean something for MeshCore. */
-const MESHCORE_FILTER_IDS = ["jraw-channel", "jraw-decrypted", "jraw-region"];
+const MESHCORE_FILTER_IDS = ["jraw-channel", "jraw-decrypted", "jraw-region", "jraw-hash-size"];
 
 function meshCoreNodeTypeLabel(type) {
   switch (Number(type)) {
@@ -1837,7 +2138,7 @@ function degreesPositionContent(latitude, longitude) {
 }
 
 const JRAW_PACKET_COLUMNS = {
-  mc: ["Time", "Payload", "Channel", "Contents", "From", "To", "Region", "Path", "Route", "Gateway", "Bytes", "SNR", "RSSI", "Source"],
+  mc: ["Time", "Payload", "Channel", "Contents", "From", "To", "Region", "Path", "Heard", "Hash size", "Route", "Bytes", "SNR", "RSSI"],
   rnode: ["Time", "Packet type", "Context", "Name", "Destination", "Gateway", "Bytes", "SNR", "RSSI", "Source"],
 };
 
@@ -1877,6 +2178,7 @@ async function loadPackets(run) {
       options.regions.map((region) => ({ value: region.value, label: region.count >= 0 ? `${region.label} (${fmtNum(region.count)})` : region.label })),
       state.jrawRegion,
     );
+    fillFilterSelect($("jraw-hash-size"), state.jrawHashSize, "Any path hash size", options.hash_sizes || []);
 
     const params = new URLSearchParams({ kind: String(kind), limit: "500" });
     if (state.jrawPayload) params.set("payload", state.jrawPayload);
@@ -1884,8 +2186,11 @@ async function loadPackets(run) {
     if (meshCore && state.jrawChannel) params.set("channel", state.jrawChannel);
     if (meshCore && state.jrawDecrypted) params.set("decrypted", state.jrawDecrypted);
     if (meshCore && state.jrawRegion) params.set("region", state.jrawRegion);
+    if (meshCore && state.jrawHashSize) params.set("hash_size", state.jrawHashSize);
     if (state.jrawSearch.trim()) params.set("q", state.jrawSearch.trim());
     const filtered = [...params.keys()].length > 2;
+    // MeshCore: one row per packet, its copies listed as receptions.
+    if (meshCore) params.set("group", "true");
     const frames = await fetchJson(run, `/api/raw?${params}`);
     renderIfChanged("packets", frames, `${family}|${params}|${state.nodeNamesVersion}`, () => {
       renderPacketHead(family);
@@ -1912,10 +2217,90 @@ async function loadPackets(run) {
   });
 }
 
+/** The node a MeshCore copy was heard from, or why the frame cannot tell. */
+function lastHopElement(hop, tag = "span") {
+  const container = element(tag, "");
+  if (!hop) {
+    const unknown = element("span", "muted", "not in frame");
+    unknown.title = "direct-routed frames drop each hop from their path; zero-hop group text and requests carry no sender";
+    container.appendChild(unknown);
+    return container;
+  }
+  container.appendChild(hashMatchElement(hop.node));
+  if (hop.via === "sender") {
+    const direct = element("span", "muted", " sender");
+    direct.title = "heard straight from the sender, with no repeater in between";
+    container.appendChild(direct);
+  }
+  return container;
+}
+
+/** Every copy of a MeshCore packet, in a full-width row under the packet. */
+function meshCoreReceptionsRow(frame, columns) {
+  const row = element("tr", "reception-row");
+  const cell = element("td");
+  cell.colSpan = columns;
+  const table = element("table", "detail-table");
+  const head = document.createElement("tr");
+  for (const [label, className] of [["Heard", ""], ["Gateway", ""], ["Source", ""], ["SNR", "num"], ["RSSI", "num"], ["Last hop", ""], ["Path", ""]]) {
+    head.appendChild(element("th", className, label));
+  }
+  const thead = document.createElement("thead");
+  thead.appendChild(head);
+  table.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  for (const copy of frame.receptions || []) {
+    const line = document.createElement("tr");
+    line.appendChild(clockElement("td", "clock-time", copy.received_at));
+    const gateway = element("td", "", gatewayLabel(copy.gateway_id));
+    gateway.title = copy.gateway_id;
+    line.appendChild(gateway);
+    line.appendChild(element("td", "muted", copy.source === "mqtt" ? "MQTT" : "PHY"));
+    line.appendChild(element("td", "num", fmtSnr(copy.rx_snr)));
+    line.appendChild(element("td", "num", fmtRssi(copy.rx_rssi)));
+    line.appendChild(lastHopElement(copy.last_hop, "td"));
+    line.appendChild(meshCorePathElement(copy, "td"));
+    tbody.appendChild(line);
+  }
+  table.appendChild(tbody);
+  cell.appendChild(table);
+  row.appendChild(cell);
+  return row;
+}
+
+/** How often a MeshCore packet was heard; opens the list of copies. */
+function meshCoreHeardCell(frame, row, columns) {
+  const cell = element("td", "heard");
+  const count = frame.reception_count || 1;
+  const gateways = frame.gateway_count || 1;
+  const details = document.createElement("details");
+  details.className = "heard-toggle";
+  const summary = element("summary", "", `${count}×${gateways > 1 ? ` · ${gateways} gateways` : ""}`);
+  summary.title = `heard ${count} time${count === 1 ? "" : "s"} by ${gateways} gateway${gateways === 1 ? "" : "s"}; open for every copy and its path`;
+  details.appendChild(summary);
+  cell.appendChild(details);
+  let extra = null;
+  details.addEventListener("toggle", () => {
+    if (details.open && !extra) {
+      extra = meshCoreReceptionsRow(frame, columns);
+      row.after(extra);
+    } else if (!details.open && extra) {
+      extra.remove();
+      extra = null;
+    }
+  });
+  return cell;
+}
+
 function renderJrawPackets(frames, family, filtered) {
   const body = $("packets-body");
   body.innerHTML = "";
-  $("packet-count").textContent = `${frames.length} shown${frames.length >= 500 ? " (newest 500)" : ""}`;
+  if (family === "mc") {
+    const copies = frames.reduce((sum, frame) => sum + (frame.reception_count || 1), 0);
+    $("packet-count").textContent = `${frames.length} packets · ${copies} copies heard${frames.length >= 500 ? " (newest 500 packets)" : ""}`;
+  } else {
+    $("packet-count").textContent = `${frames.length} shown${frames.length >= 500 ? " (newest 500)" : ""}`;
+  }
   if (!frames.length) {
     const row = document.createElement("tr");
     const cell = element("td", "muted", filtered ? "No frames match these filters." : "No frames yet.");
@@ -1928,7 +2313,7 @@ function renderJrawPackets(frames, family, filtered) {
   for (const frame of frames) {
     const row = document.createElement("tr");
     const add = (cell) => row.appendChild(cell);
-    add(timeElement("td", "", frame.received_at, ` · seq ${frame.sequence}`));
+    add(clockElement("td", "clock-time", frame.received_at, ` · seq ${frame.sequence}`));
     if (family === "mc") {
       add(element("td", "", frame.payload_name || frame.kind_name));
       add(meshCoreChannelElement(frame, "td"));
@@ -1948,8 +2333,22 @@ function renderJrawPackets(frames, family, filtered) {
       else to.appendChild(element("span", "mono", frame.destination_hash || "—"));
       add(to);
       add(meshCoreRegionElement(frame, "td"));
+      // The path of the first copy heard; every copy's path is in "Heard".
       add(meshCorePathElement(frame, "td"));
+      add(meshCoreHeardCell(frame, row, JRAW_PACKET_COLUMNS.mc.length));
+      add(element("td", "", frame.path_hash_size == null ? "—" : `${frame.path_hash_size} B`));
       add(element("td", "", frame.route_name || "—"));
+      add(element("td", "num", fmtBytes(frame.frame_len)));
+      const snr = element("td", "num", fmtSnr(frame.best_snr));
+      const rssi = element("td", "num", fmtRssi(frame.best_rssi));
+      if ((frame.reception_count || 1) > 1) {
+        snr.title = "best of all copies";
+        rssi.title = "best of all copies";
+      }
+      add(snr);
+      add(rssi);
+      body.appendChild(row);
+      continue;
     } else {
       add(element("td", "", frame.route_name || "—"));
       add(element("td", "", frame.payload_name || frame.kind_name));
@@ -1994,7 +2393,7 @@ function renderPackets(packets) {
 
   for (const packet of packets) {
     const row = document.createElement("tr");
-    row.appendChild(timeElement("td", "", packet.received_at, ` · #${packet.packet_id}`));
+    row.appendChild(clockElement("td", "clock-time", packet.received_at, ` · #${packet.packet_id}`));
 
     const from = element("td", "", packet.from_name || shortId(packet.from_num));
     from.title = shortId(packet.from_num);
@@ -2029,9 +2428,12 @@ async function loadChat(run) {
   await loadNodeNames(run);
   await loadChannels(run);
   const channel = state.channel;
-  const query = channel === "" ? "" : `?channel=${encodeURIComponent(channel)}`;
+  const params = new URLSearchParams();
+  if (channel !== "") params.set("channel", channel);
+  if (state.chatNetwork) params.set("network", state.chatNetwork);
+  const query = params.toString() ? `?${params}` : "";
   const messages = await fetchJson(run, `/api/messages${query}`);
-  renderIfChanged("chat", messages, channel, () => renderMessages(messages));
+  renderIfChanged("chat", messages, `${channel}|${state.chatNetwork}`, () => renderMessages(messages));
 }
 
 function nodeRoleLabel(role) {
@@ -2568,7 +2970,7 @@ function renderNodeDetail(body, data) {
     row.appendChild(element("td", "num", fmtRssi(packet.rx_rssi)));
     row.appendChild(element("td", "mono", relayId(packet.relay_node) || "—"));
     row.appendChild(element("td", "", packet.via_mqtt ? "MQTT" : "LoRa"));
-    row.appendChild(timeElement("td", "", packet.received_at));
+    row.appendChild(clockElement("td", "clock-time", packet.received_at));
     tbody.appendChild(row);
   }
   table.appendChild(tbody);
@@ -2801,6 +3203,12 @@ function renderRaw(frames) {
     head.appendChild(gateway);
     head.appendChild(element("span", "muted", frame.source === "mqtt" ? "source MQTT" : "source PHY"));
     if (frame.decrypted) head.appendChild(decryptedTag());
+    if (frame.region_code != null) {
+      const region = element("span", "region-tag");
+      region.appendChild(textNode("region "));
+      region.appendChild(meshCoreRegionElement(frame));
+      head.appendChild(region);
+    }
     if (frame.source !== "mqtt" && frame.kind_name !== "meshtastic") {
       head.appendChild(element("span", "muted", `seq ${frame.sequence}`));
     }
@@ -2827,6 +3235,7 @@ function renderRaw(frames) {
       add("path", frame.path_hex);
     }
     add("path hash size", frame.path_hash_size == null ? null : `${frame.path_hash_size} B`);
+    if (frame.kind === 1) add("last hop", lastHopElement(frame.last_hop));
     add("node type", frame.node_type == null ? null : meshCoreNodeTypeLabel(frame.node_type));
     add("text", frame.payload_text);
     add("sender", frame.sender ? hashMatchElement(frame.sender) : frame.sender_hash);
@@ -2958,8 +3367,13 @@ async function runRefresh(run, force) {
   const paused = !force && tabHasOpenDetails(tab);
   try {
     if (!paused && ((tab === "stats" && state.statsFamily === "mt") || tab === "channels")) {
-      const data = await fetchJson(run, "/api/stats");
-      renderStatus(data.status);
+      // The status changes every second; the stats are fetched without it
+      // so an unchanged result comes back as 304.
+      const [status, data] = await Promise.all([
+        fetchJson(run, "/api/status"),
+        fetchJson(run, "/api/stats?status=false"),
+      ]);
+      renderStatus(status);
       if (tab === "stats") {
         renderIfChanged("stats", data.stats, "", () => renderStats(data.stats));
       } else {
@@ -2989,7 +3403,8 @@ async function runRefresh(run, force) {
         await loadTraces(run);
       } else if (tab === "sources") {
         const sources = status.sources || [];
-        renderIfChanged("sources", sources, "", () => renderSources(sources));
+        state.meshCoreGateways = await fetchJson(run, "/api/meshcore-gateways");
+        renderIfChanged("sources", sources, state.meshCoreGateways.join(","), () => renderSources(sources));
       }
     }
     if (run.signal.aborted) return;
@@ -3026,6 +3441,21 @@ function bind() {
     state.channel = event.target.value;
     refreshActive(true);
   });
+  $("chat-network").addEventListener("change", (event) => {
+    state.chatNetwork = event.target.value;
+    refreshActive(true);
+  });
+  for (const button of document.querySelectorAll("#traces-family button")) {
+    button.addEventListener("click", () => {
+      state.tracesFamily = button.dataset.family;
+      for (const other of document.querySelectorAll("#traces-family button")) {
+        const active = other === button;
+        other.classList.toggle("active", active);
+        other.setAttribute("aria-selected", active ? "true" : "false");
+      }
+      refreshActive(true);
+    });
+  }
   $("raw-kind").addEventListener("change", (event) => {
     state.rawKind = event.target.value;
     refreshActive(true);
@@ -3047,6 +3477,7 @@ function bind() {
     ["jraw-channel", "jrawChannel"],
     ["jraw-decrypted", "jrawDecrypted"],
     ["jraw-region", "jrawRegion"],
+    ["jraw-hash-size", "jrawHashSize"],
   ]) {
     $(id).addEventListener("change", (event) => {
       state[key] = event.target.value;
@@ -3061,7 +3492,7 @@ function bind() {
   });
   // Payload and route numbers mean different things per network.
   $("packet-family").addEventListener("change", () => {
-    for (const key of ["jrawPayload", "jrawRoute", "jrawChannel", "jrawDecrypted", "jrawRegion", "jrawSearch"]) state[key] = "";
+    for (const key of ["jrawPayload", "jrawRoute", "jrawChannel", "jrawDecrypted", "jrawRegion", "jrawSearch", "jrawHashSize"]) state[key] = "";
     $("jraw-search").value = "";
     $("jraw-decrypted").value = "";
   });

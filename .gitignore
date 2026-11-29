@@ -1,8 +1,11 @@
 /target
 **/*.rs.bk
 
-# Local configs (examples are tracked)
+# Local configs (examples are tracked), and backups of them: they hold
+# broker passwords and channel keys.
 muxtastic.toml
+muxtastic.toml.*
+*.bak
 config.yaml
 configs/config.yaml
 configs/muxtastic.toml

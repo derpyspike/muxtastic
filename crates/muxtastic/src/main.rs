@@ -447,12 +447,20 @@ fn spawn_cleanup(
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        if days == 0 {
-            return;
-        }
+        // Hourly upkeep: prune expired history (when a retention is set),
+        // then refresh the query planner's statistics.
         loop {
             let db = Arc::clone(&database);
-            match tokio::task::spawn_blocking(move || db.cleanup_older_than(days)).await {
+            let upkeep = tokio::task::spawn_blocking(move || {
+                let removed = if days > 0 {
+                    db.cleanup_older_than(days)
+                } else {
+                    Ok(0)
+                };
+                db.refresh_statistics();
+                removed
+            });
+            match upkeep.await {
                 Ok(Ok(removed)) if removed > 0 => {
                     info!(removed, days, "pruned old web history");
                 }

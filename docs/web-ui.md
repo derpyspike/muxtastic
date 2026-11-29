@@ -164,6 +164,10 @@ shows the region name, anything else shows the raw code. Private (`$name`)
 regions have keys that cannot be derived and stay unnamed. With a 16-bit code a
 configured region matches a foreign frame by chance about once in 65,536.
 
+A region-scoped message shows its region in **Chat** and **Raw feeds** too, and
+the MeshCore stats break distinct packets down by region (including "not
+region-scoped").
+
 Path hashes are resolved against the MeshCore nodes heard so far (repeaters and
 room servers only, since those forward). Hashes are one to three bytes long, so
 several known nodes can share one: the UI then lists the candidates in amber
@@ -171,6 +175,32 @@ instead of picking one, and shows a bare hash when no known node matches. A
 flood frame's path is the repeaters it has passed, in order; a direct frame's
 path is the route still ahead; a `TRACE` frame shows its requested route with
 the SNR each hop has recorded so far.
+
+### One packet, many copies
+
+A flood reaches a gateway several times over different repeaters, and every
+copy is stored. Since schema v17 each MeshCore frame also stores a `packet_hash`:
+the first 8 bytes of SHA-256 over the payload type and payload, which is what
+the firmware uses to recognise a packet it has already seen. Copies of one
+packet share it however they were relayed. (The firmware also hashes a TRACE's
+path length so each hop's copy is new to it; here all copies of a trace are one
+packet.) The migration fills it in for frames already stored.
+
+The **Packets** tab lists each MeshCore packet once, at the time it was first
+heard, with how many copies were heard by how many gateways and the best SNR
+and RSSI among them. Opening the `N×` cell lists every copy with its time,
+gateway, source, SNR, RSSI, last hop and path.
+
+The **last hop** is the node a copy was heard from: the last repeater of a
+flood path, the sender itself when no repeater relayed it (adverts, frames that
+name their sender, discovery answers), or for a TRACE the last hop it reached.
+A direct-routed frame drops each hop from its path as it goes, and zero-hop
+group text names no sender, so for those the frame cannot tell and the UI says
+so.
+
+The path hash size (1, 2 or 3 bytes, chosen by the sender) is stored as
+`path_hash_size`. The Packets tab shows and filters it, Raw feeds show it, and
+the MeshCore stats break distinct packets down by it.
 
 ## Map
 
@@ -217,9 +247,11 @@ no local node, so the row is hidden.
 ## Tabs
 
 - **Mesh Stats** — a network switch for Meshtastic, MeshCore and Reticulum.
-  MeshCore shows frames, nodes, repeaters, distinct group messages, average
-  hops, payload types, routes, channels (`JC:` names, or the bare hash when no
-  key fits), top chat senders, busiest repeaters and regions; Reticulum shows
+  MeshCore shows frames, distinct packets with copies per packet, nodes,
+  repeaters, distinct group messages, average hops, payload types, routes,
+  channels (`JC:` names, or the bare hash when no key fits), top chat senders,
+  busiest repeaters, and pies of regions and path hash sizes over distinct
+  packets; Reticulum shows
   frames, announced destinations, packet types and contexts. Meshtastic: total packets, messages, nodes, payload bytes, raw frames,
   receptions and multi-heard packets; per-hour packet/byte counts for the last
   hour; a 24-hour packet chart; channel-mix and portnum pie charts; portnum,
@@ -236,7 +268,10 @@ no local node, so the row is hidden.
   a packet was heard, an expandable reception list shows each repeat, including
   the same gateway more than once, with its own SNR, RSSI, `Δf`, `CR`, relay
   node and hop data. The channel dropdown filters the log and omits opaque/PKI
-  channels. Packets decoded with an extra channel key show a `decrypted` marker.
+  channels; the network dropdown shows only Meshtastic messages (including
+  bridged `JC:` copies) or only messages decrypted from MeshCore frames.
+  Region-scoped MeshCore messages show their region. Packets decoded with an
+  extra channel key show a `decrypted` marker.
 - **Nodes** — a family switch for Meshtastic, MeshCore and Reticulum; MeshCore
   and Reticulum lists come from stored JRAW adverts and sort by any column.
   MeshCore nodes that sent an
@@ -254,14 +289,18 @@ no local node, so the row is hidden.
 - **Packets** — family switch for Meshtastic packets, MeshCore JRAW and
   Reticulum JRAW. The Meshtastic table is protocol-oriented with time,
   sender/recipient, portnum, text contents, channel, hearing gateways, bytes,
-  RF metrics, source and decryption state. The MeshCore table shows route,
+  RF metrics, source and decryption state. The MeshCore table lists each
+  packet once with all of its copies (see
+  [One packet, many copies](#one-packet-many-copies)) and shows route,
   payload, decrypted group text, the path with repeater names, sender and
-  destination, channel hash and name, region, and ADVERT node type and position
+  destination, channel hash and name, region, path hash size, and ADVERT node
+  type and position
   (see [MeshCore channels and regions](#meshcore-channels-and-regions)).
   It filters by payload type, channel (named channels first, then bare hashes,
   each with its frame count), decrypted or undecrypted group frames, region
   (any region-scoped frame, one configured region, or an unknown code), route,
-  and free text over contents, node and repeater names, channels and hashes.
+  path hash size, and free text over contents, node and repeater names
+  (including those of every copy's path and last hop), channels and hashes.
   Filters that need the parsed frame (decryption, region, text) look through
   the newest 50,000 frames of the feed. The Reticulum table filters by packet
   type, context and text.
@@ -269,20 +308,31 @@ no local node, so the row is hidden.
   and decrypted/not decrypted.
 - **Channels** — per-channel packet count, payload bytes, packets/h, bytes/h and
   percentage of all packets, with an expandable node breakdown ordered by
-  packet count.
+  packet count. The breakdown is fetched (`/api/channel-nodes`) when a channel
+  is opened.
 - **Raw feeds** — reassembled Nexus `JRAW` frames plus a Meshtastic packet feed.
   Type 1 (JenCore/MeshCore) shows route, payload type, path hashes,
   sender/destination hashes and ADVERT name/public key when present; type 2
   (JenRNode/Reticulum) shows the raw payload plus parsed packet/context,
   destination hash, public key and announce name when present; type 3
   (Meshtastic) shows the encoded `MeshPacket` and portnum. Each row has expandable hex, shows
-  `Δf`/`CR` when present, and marks frames decoded with an extra key.
+  `Δf`/`CR` when present, and marks frames decoded with an extra key. MeshCore
+  frames also show their region and last hop; this feed lists every copy.
 - **Receptions** — recent per-gateway packet observations with receiver,
   packet/from ids, relay node, source, SNR, RSSI, `Δf`, `CR`, hops, receive
   time and a `decrypted` marker.
-- **Traces** — recent traceroutes as dropdowns. Each opens horizontal direct
+- **Traces** — a network switch. Meshtastic: recent traceroutes as dropdowns.
+  Each opens horizontal direct
   and back-route graphs with hop node IDs and per-hop SNR when present; a
   `decrypted` marker identifies traces recovered with an extra key.
+  MeshCore: TRACE packets and node discovery rounds from the newest 5,000
+  frames of those types. A trace shows its requested route with the SNR each
+  reached hop measured (unreached hops dashed; the originator is not named in
+  the packet) and every copy heard. A discovery round is a zero-hop request
+  and the repeaters' answers, matched by tag: each answer shows the node (from
+  its public key), the SNR at which it heard the request and the SNR/RSSI at
+  which our gateway heard the answer. Most rounds are answers only, since the
+  request is zero-hop and its sender is often out of our range.
 - **Sources** — all configured physical links and MQTT sources (including the
   read-only MQTT source) rendered like the node header: colour badge, long
   name, firmware/LoRa/hardware details, endpoint, connected/offline state,
@@ -300,6 +350,11 @@ no local node, so the row is hidden.
   flatten the rest.
   Each relay byte is shown with any matching zero-hop neighbour names (last
   byte of the node number), or `unknown` when there is no match.
+  Sources that have heard MeshCore frames also get **MeshCore last hops**: the
+  same table, charts and timelines over the gateway's newest 20,000 MeshCore
+  frames, grouped by [last hop](#one-packet-many-copies). A node heard under
+  1-, 2- and 3-byte hashes counts as one when each hash can only be that known
+  node; frames that do not tell their last hop are counted in a note.
 
 Gateway ids are resolved to a node name whenever the node is known; the raw
 `!hex` id is only shown when the node has never been heard. This applies to the
@@ -324,10 +379,18 @@ Polling behaviour:
   pressing Refresh cancels the refresh in flight and starts a new one, so a late
   response never overwrites a newer view.
 - A list is only rebuilt when its data changed; relative times ("5m ago") are
-  updated in place. `/api/node-names` is fetched at most every 30 seconds.
+  updated in place. The packet lists (Packets tab and the node view) show the
+  local clock time instead, `HH:MM:SS` for today and `YYYY-MM-DD HH:MM:SS`
+  for other days, with the relative time in the tooltip. `/api/node-names` is fetched at most every 30 seconds.
 - While a panel inside the active tab is expanded, that tab's list is not
   rebuilt (the footer says so); the status header keeps updating. Refresh
   forces a rebuild.
+- JSON API responses carry an `ETag`. The page sends it back with
+  `If-None-Match`; an unchanged response is answered with `304 Not Modified`
+  and the page reuses what it already has without parsing or re-rendering it.
+- `/api/stats` scans the whole packet history. When computing it takes 200 ms
+  or more, the result is reused for 10 seconds; smaller databases are always
+  answered fresh.
 
 Suspect values are shown in red instead of being hidden: timestamps in the
 future or before 2020, a chat message whose radio `rx_time` is more than an
@@ -345,13 +408,19 @@ unknown SNR (`-128`) are marked as unknown.
 | `GET /static/app.js` | Dashboard script |
 | `GET /static/leaflet.js`, `/static/leaflet.css` | Embedded map library |
 | `GET /api/raw-filters?kind=1\|2` | Filter choices for a raw feed with frame counts |
-| `GET /api/raw?kind=…&payload=&route=&channel=&decrypted=&region=&q=` | The raw frame list accepts these optional filters |
+| `GET /api/raw?kind=…&payload=&route=&channel=&decrypted=&region=&hash_size=&q=` | The raw frame list accepts these optional filters |
+| `GET /api/raw?kind=1&group=true&limit=500` | MeshCore packets, each once with every copy in `receptions` |
+| `GET /api/meshcore-traces?limit=200` | MeshCore TRACE packets and node discovery rounds |
+| `GET /api/meshcore-relays?gateway=!hex&limit=100` | Last-hop counts, RSSI/SNR/Δf stats and samples for one gateway |
+| `GET /api/meshcore-gateways` | Gateways that have stored MeshCore frames |
 | `GET /api/jraw-stats?kind=1\|2` | MeshCore or Reticulum statistics for the Mesh Stats tab |
 | `GET /api/config` | Map tile source and the names (never keys) of the configured MeshCore channels and regions |
 | `GET /static/style.css` | Dashboard styles |
-| `GET /api/stats` | Live status, node cards, physical/MQTT sources, rates, percentages, channel/node breakdowns and channel list |
+| `GET /api/stats?status=false` | The same without the live status, so an unchanged result can be answered with 304 |
+| `GET /api/stats` | Live status, node cards, physical/MQTT sources, rates, percentages, per-channel counts (with `key` and `node_count`) and channel list |
+| `GET /api/channel-nodes?key=<name\|#index>` | Senders on one channel, busiest first, with packet count, share and bytes |
 | `GET /api/status` | Lightweight live status/source/client payload without database stats |
-| `GET /api/messages?channel=<name\|#index>&limit=200` | Text messages, newest first |
+| `GET /api/messages?channel=<name\|#index>&network=meshtastic\|meshcore&limit=200` | Text messages, newest first |
 | `GET /api/nodes` | Known nodes with hardware |
 | `GET /api/node-names` | Lightweight node id/name list for resolving labels |
 | `GET /api/nodes/{num}` | One node plus its recent packet rows |
@@ -374,7 +443,18 @@ All responses are JSON except `/` and the static assets.
 
 ## Database
 
-The file is ordinary SQLite (WAL mode). While the daemon runs:
+The file is ordinary SQLite (WAL mode). On start and then every hour the
+daemon runs `PRAGMA optimize` (bounded by `analysis_limit`), which keeps the
+index statistics in `sqlite_stat1` current so SQLite picks the right indexes.
+
+The `(from_num, packet_id)` unique indexes on `packets`, `messages` and
+`packet_receptions` are partial (`WHERE packet_id > 0`). SQLite only uses such
+an index when the query itself says `packet_id > 0`, so queries that look up or
+join on that pair include the condition. Without it a lookup walks every
+packet of the sender, which made `/api/stats` take over 10 seconds on a
+database with about 120,000 packets.
+
+While the daemon runs:
 
 ```bash
 sqlite3 data/muxtastic.db
@@ -391,7 +471,7 @@ Tables:
 | `channels` | Global channel index/name fallback |
 | `node_channels` | Per-receiver channel index/name map (since schema v9) |
 | `jraw_nodes` | MeshCore/Reticulum advert nodes, public keys and frame counts (schema v12). Since schema v16 advertised MeshCore nodes are keyed by full public key and keep their advertised `latitude`/`longitude` |
-| `raw_frames` | Reassembled JRAW frames plus Meshtastic packet protobufs, kind/source, gateway, sequence, frame blob, MeshCore header fields, Nexus diagnostics and RF metrics |
+| `raw_frames` | Reassembled JRAW frames plus Meshtastic packet protobufs, kind/source, gateway, sequence, frame blob, MeshCore header fields, Nexus diagnostics and RF metrics. Since schema v17 MeshCore frames also store `packet_hash` (shared by every copy of a packet) and `path_hash_size` |
 | `traceroutes` | Traceroute responses with direct `route`/`snr_towards` and back `route_back`/`snr_back` JSON arrays |
 
 The `bytes` column is the decoded payload length (or encrypted payload length

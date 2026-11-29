@@ -18,9 +18,9 @@ use tokio::sync::watch;
 use tracing::info;
 
 use crate::db::{
-    Database, DirectNode, JrawNode, JrawStats, Message, MqttGateway, Node, NodeName, PacketFilter,
-    PacketFilterOptions, PacketListEntry, PacketRow, RawFilter, RawFilterOptions, RawFrame, Reception, RelaySample, RelayStats,
-    Stats, Traceroute,
+    Database, DirectNode, JrawNode, JrawStats, MeshCoreRelayStats, MeshCoreTraceEntry, Message,
+    MqttGateway, Node, NodeName, PacketFilter, PacketFilterOptions, PacketListEntry, PacketRow,
+    RawFilter, RawFilterOptions, RawFrame, Reception, RelaySample, RelayStats, Stats, Traceroute,
 };
 
 /// One physical node in the multi-node status payload.
@@ -179,6 +179,11 @@ fn router(state: WebState) -> Router {
         .route("/api/jraw-stats", get(api_jraw_stats))
         .route("/api/relay-stats", get(api_relay_stats))
         .route("/api/relay-series", get(api_relay_series))
+        .route("/api/meshcore-traces", get(api_meshcore_traces))
+        .route("/api/meshcore-relays", get(api_meshcore_relays))
+        .route("/api/meshcore-gateways", get(api_meshcore_gateways))
+        .route("/api/channel-nodes", get(api_channel_nodes))
+        .layer(axum::middleware::from_fn(json_etag))
         .with_state(state)
 }
 
@@ -282,14 +287,25 @@ async fn api_config(State(state): State<WebState>) -> Json<UiConfig> {
 
 #[derive(Serialize)]
 struct StatsResponse {
-    status: StatusSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<StatusSnapshot>,
     stats: Stats,
 }
 
-async fn api_stats(State(state): State<WebState>) -> Result<Json<StatsResponse>, ApiError> {
+#[derive(Deserialize)]
+struct StatsQuery {
+    /// `false` leaves out the live status. The status changes every second
+    /// (uptime), so without it an unchanged result can be answered with 304.
+    status: Option<bool>,
+}
+
+async fn api_stats(
+    State(state): State<WebState>,
+    Query(query): Query<StatsQuery>,
+) -> Result<Json<StatsResponse>, ApiError> {
     let stats = blocking(state.db.clone(), |db| db.query_stats()).await?;
     Ok(Json(StatsResponse {
-        status: (state.status)(),
+        status: query.status.unwrap_or(true).then(|| (state.status)()),
         stats,
     }))
 }
@@ -301,6 +317,8 @@ async fn api_status(State(state): State<WebState>) -> Json<StatusSnapshot> {
 #[derive(Deserialize)]
 struct MessagesQuery {
     channel: Option<String>,
+    /// `meshtastic` or `meshcore`; both when absent.
+    network: Option<String>,
     limit: Option<usize>,
 }
 
@@ -310,7 +328,7 @@ async fn api_messages(
 ) -> Result<Json<Vec<Message>>, ApiError> {
     let limit = query.limit.unwrap_or(200);
     let messages = blocking(state.db.clone(), move |db| {
-        db.query_messages(query.channel.as_deref(), limit)
+        db.query_messages_on(query.channel.as_deref(), query.network.as_deref(), limit)
     })
     .await?;
     Ok(Json(messages))
@@ -354,6 +372,10 @@ struct RawQuery {
     decrypted: Option<bool>,
     region: Option<String>,
     q: Option<String>,
+    /// MeshCore path hash size in bytes.
+    hash_size: Option<i64>,
+    /// `true`: one entry per MeshCore packet with all of its copies.
+    group: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -383,6 +405,8 @@ async fn api_raw(
         decrypted: query.decrypted,
         region: query.region,
         search: query.q,
+        path_hash_size: query.hash_size,
+        group: query.group.unwrap_or(false),
     };
     let frames = blocking(state.db.clone(), move |db| {
         db.query_raw_frames_filtered(&filter, limit)
@@ -391,11 +415,124 @@ async fn api_raw(
     Ok(Json(frames))
 }
 
+/// Largest API response that gets an ETag; bigger ones are sent as they are.
+const ETAG_MAX_BODY: usize = 32 * 1024 * 1024;
+
+/// Give successful JSON API responses an ETag and answer a matching
+/// `If-None-Match` with 304. The UI polls every few seconds and most polls
+/// return the same data: this spares sending and re-parsing it.
+async fn json_etag(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let api = request.uri().path().starts_with("/api/");
+    let wanted = request
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let response = next.run(request).await;
+    let json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    if !api || !json || response.status() != StatusCode::OK {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, ETAG_MAX_BODY).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "response too large").into_response();
+    };
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let tag = format!("\"{:016x}\"", hasher.finish());
+    let matches = wanted
+        .as_deref()
+        .is_some_and(|value| value.split(',').any(|candidate| candidate.trim() == tag));
+    let caching = [
+        (header::ETAG, tag),
+        (header::CACHE_CONTROL, "no-cache".to_owned()),
+    ];
+    if matches {
+        return (StatusCode::NOT_MODIFIED, caching).into_response();
+    }
+    for (name, value) in caching {
+        if let Ok(value) = value.parse() {
+            parts.headers.insert(name, value);
+        }
+    }
+    Response::from_parts(parts, axum::body::Body::from(bytes))
+}
+
+#[derive(Deserialize)]
+struct ChannelNodesQuery {
+    /// Channel name, or `#index` for an unnamed channel.
+    key: String,
+}
+
+async fn api_channel_nodes(
+    State(state): State<WebState>,
+    Query(query): Query<ChannelNodesQuery>,
+) -> Result<Json<Vec<crate::db::ChannelNodeCount>>, ApiError> {
+    let nodes = blocking(state.db.clone(), move |db| db.query_channel_nodes(&query.key)).await?;
+    Ok(Json(nodes))
+}
+
 async fn api_channels(
     State(state): State<WebState>,
 ) -> Result<Json<Vec<crate::db::ChannelInfo>>, ApiError> {
     let channels = blocking(state.db.clone(), |db| db.query_channels()).await?;
     Ok(Json(channels))
+}
+
+#[derive(Deserialize)]
+struct LimitQuery {
+    limit: Option<usize>,
+}
+
+async fn api_meshcore_traces(
+    State(state): State<WebState>,
+    Query(query): Query<LimitQuery>,
+) -> Result<Json<Vec<MeshCoreTraceEntry>>, ApiError> {
+    let limit = query.limit.unwrap_or(200);
+    let traces = blocking(state.db.clone(), move |db| db.query_meshcore_traces(limit)).await?;
+    Ok(Json(traces))
+}
+
+#[derive(Deserialize)]
+struct MeshCoreRelaysQuery {
+    /// Gateway node, as `!xxxxxxxx` or a decimal node number.
+    gateway: String,
+    limit: Option<usize>,
+}
+
+/// A node number written as `!xxxxxxxx` or in decimal.
+fn parse_node_num(text: &str) -> Option<i64> {
+    let text = text.trim();
+    match text.strip_prefix('!') {
+        Some(hex) => u32::from_str_radix(hex, 16).ok().map(i64::from),
+        None => text.parse::<u32>().ok().map(i64::from),
+    }
+}
+
+async fn api_meshcore_gateways(
+    State(state): State<WebState>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    let gateways = blocking(state.db.clone(), |db| db.query_meshcore_gateways()).await?;
+    Ok(Json(gateways))
+}
+
+async fn api_meshcore_relays(
+    State(state): State<WebState>,
+    Query(query): Query<MeshCoreRelaysQuery>,
+) -> Result<Json<MeshCoreRelayStats>, ApiError> {
+    let Some(gateway) = parse_node_num(&query.gateway) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "gateway must be !xxxxxxxx or a node number".to_owned(),
+        ));
+    };
+    let limit = query.limit.unwrap_or(100);
+    let stats = blocking(state.db.clone(), move |db| db.query_meshcore_relays(gateway, limit)).await?;
+    Ok(Json(stats))
 }
 
 #[derive(Deserialize)]

@@ -200,6 +200,7 @@ input[type="search"] { min-width: 280px; }
 .legend-entry { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .legend-swatch { width: 9px; height: 9px; border-radius: 2px; flex: 0 0 9px; }
 .packet-contents { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.clock-time { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .relay-stats { display: flex; flex-direction: column; gap: 14px; }
 .relay-table td { vertical-align: top; }
 .relay-metric { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; }
@@ -376,3 +377,9 @@ th[data-sort]:focus-visible, th[data-jsort]:focus-visible, .subtabs button:focus
 
 /* Decrypted MeshCore text in the packet list wraps instead of being cut off. */
 .packet-contents.readable { white-space: normal; overflow: visible; min-width: 220px; max-width: 420px; color: var(--text); }
+.reception-row > td { background: var(--panel-2); padding: 8px 12px 12px; }
+.reception-row .detail-table { width: 100%; }
+.heard-toggle summary { cursor: pointer; white-space: nowrap; color: var(--blue); }
+.region-tag { white-space: nowrap; }
+.trace-node.pending { opacity: 0.5; border-style: dashed; }
+.relay-note { font-size: 12px; margin: 4px 0 8px; }

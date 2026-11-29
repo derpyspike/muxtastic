@@ -423,6 +423,26 @@ pub struct MeshCoreInfo {
     /// Sender's clock when the advert was signed (Unix seconds).
     pub advert_timestamp: Option<u32>,
     pub trace: Option<MeshCoreTrace>,
+    /// A node discovery request or response (CONTROL frame).
+    pub discover: Option<MeshCoreDiscover>,
+}
+
+/// A CONTROL frame used for node discovery: a zero-hop "who is around"
+/// request, or a repeater's answer to one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshCoreDiscover {
+    /// Request (`true`) or response.
+    pub request: bool,
+    /// Random tag a response copies from its request.
+    pub tag: u32,
+    /// Node types the request asks for, as a bit set (`1 << type`).
+    pub filter: Option<u8>,
+    /// Type of the responding node (2 = repeater).
+    pub node_type: Option<u8>,
+    /// SNR in quarter dB at which the responder heard the request.
+    pub snr_quarters: Option<i8>,
+    /// Responder's public key, or its first 8 bytes for a prefix-only answer.
+    pub public_key: Option<Vec<u8>>,
 }
 
 /// A TRACE frame: the route it was asked to follow and the SNR each hop saw.
@@ -437,6 +457,50 @@ pub struct MeshCoreTrace {
 }
 
 impl MeshCoreInfo {
+    /// Identity of the packet, the same for every copy of it however it was
+    /// relayed: SHA-256 over the payload type and payload, like the firmware's
+    /// duplicate check. The firmware also hashes a TRACE's path length so each
+    /// hop's copy counts as new; here every copy of a trace is one packet.
+    pub fn packet_hash(&self, frame: &[u8]) -> [u8; 8] {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update([self.payload_type]);
+        hasher.update(self.payload(frame));
+        let digest = hasher.finalize();
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&digest[..8]);
+        out
+    }
+
+    /// Hash of the node that transmitted this copy, when the frame says:
+    /// the last repeater of a flood path, the sender of a zero-hop flood or
+    /// discovery response, or the last hop a TRACE reached. Direct-routed
+    /// frames drop each hop from their path, so they cannot tell.
+    pub fn last_hop(&self) -> Option<LastHop> {
+        if let Some(trace) = &self.trace {
+            return match trace.snr_quarters.len() {
+                0 => None,
+                reached => trace.route.get(reached - 1).cloned().map(LastHop::Repeater),
+            };
+        }
+        if let Some(discover) = &self.discover {
+            return discover
+                .public_key
+                .as_deref()
+                .map(|key| LastHop::Sender(hex(key)));
+        }
+        if self.route_type > 1 {
+            return None;
+        }
+        if let Some(last) = self.path_hashes().pop() {
+            return Some(LastHop::Repeater(last));
+        }
+        match (&self.public_key, &self.sender_hash) {
+            (Some(key), _) if self.payload_type == 0x04 => Some(LastHop::Sender(hex(key))),
+            (_, Some(hash)) => Some(LastHop::Sender(hash.clone())),
+            _ => None,
+        }
+    }
     /// The payload bytes of `frame`, the frame this info was parsed from.
     pub fn payload<'a>(&self, frame: &'a [u8]) -> &'a [u8] {
         frame.get(self.payload_at..).unwrap_or(&[])
@@ -456,6 +520,15 @@ impl MeshCoreInfo {
             .map(str::to_owned)
             .collect()
     }
+}
+
+/// The node that transmitted a MeshCore frame copy, as a hex hash or key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LastHop {
+    /// A repeater (from the path).
+    Repeater(String),
+    /// The original sender, heard without any repeater in between.
+    Sender(String),
 }
 
 pub fn meshcore_route_name(route: u8) -> &'static str {
@@ -545,6 +618,7 @@ pub fn parse_meshcore_frame(frame: &[u8]) -> Option<MeshCoreInfo> {
     let mut advert_position = None;
     let mut advert_timestamp = None;
     let mut trace = None;
+    let mut discover = None;
 
     const ADVERT_APP_DATA_AT: usize = 32 + 4 + 64;
     match payload_type {
@@ -580,6 +654,37 @@ pub fn parse_meshcore_frame(frame: &[u8]) -> Option<MeshCoreInfo> {
                 snr_quarters: path.iter().map(|byte| *byte as i8).collect(),
             });
         }
+        // CONTROL: node discovery. Request: type, filter, tag, [since].
+        // Response: type | node type, SNR x4, tag, public key (8 or 32 bytes).
+        0x0B if payload.len() >= 6 => match payload[0] & 0xF0 {
+            0x80 => {
+                discover = Some(MeshCoreDiscover {
+                    request: true,
+                    tag: u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]),
+                    filter: Some(payload[1]),
+                    node_type: None,
+                    snr_quarters: None,
+                    public_key: None,
+                });
+            }
+            0x90 => {
+                let key = payload.get(6..).filter(|key| key.len() >= 8).map(|key| {
+                    key[..key.len().min(32)].to_vec()
+                });
+                if let Some(key) = &key {
+                    sender_hash = Some(hex(&key[..1]));
+                }
+                discover = Some(MeshCoreDiscover {
+                    request: false,
+                    tag: u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]),
+                    filter: None,
+                    node_type: Some(payload[0] & 0x0F),
+                    snr_quarters: Some(payload[1] as i8),
+                    public_key: key,
+                });
+            }
+            _ => {}
+        },
         0x04 if payload.len() > ADVERT_APP_DATA_AT => {
             let flags = payload[ADVERT_APP_DATA_AT];
             node_type = Some(flags & 0x0F);
@@ -644,6 +749,7 @@ pub fn parse_meshcore_frame(frame: &[u8]) -> Option<MeshCoreInfo> {
         advert_position,
         advert_timestamp,
         trace,
+        discover,
     })
 }
 
@@ -844,6 +950,70 @@ mod tests {
         };
         assert_eq!(frame.rssi, Some(-50));
         assert_eq!(frame.snr, Some(0.0));
+    }
+
+    #[test]
+    fn meshcore_copies_share_a_packet_hash_and_name_their_last_hop() {
+        let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+        let copy = |path: &[u8]| {
+            let mut frame = vec![(5 << 2) | 1, path.len() as u8];
+            frame.extend_from_slice(path);
+            frame.extend_from_slice(&payload);
+            frame
+        };
+        let direct = copy(&[]);
+        let relayed = copy(&[0xab, 0xcd]);
+        let first = parse_meshcore_frame(&direct).unwrap();
+        let second = parse_meshcore_frame(&relayed).unwrap();
+        assert_eq!(first.packet_hash(&direct), second.packet_hash(&relayed));
+        // Group text names no sender; a relayed copy names its last repeater.
+        assert_eq!(first.last_hop(), None);
+        assert_eq!(second.last_hop(), Some(LastHop::Repeater("cd".to_owned())));
+
+        // A different payload type with the same bytes is another packet.
+        let mut other = relayed.clone();
+        other[0] = (6 << 2) | 1;
+        let other_info = parse_meshcore_frame(&other).unwrap();
+        assert_ne!(other_info.packet_hash(&other), second.packet_hash(&relayed));
+
+        // Direct routes drop each hop from the path: the last hop is unknown.
+        let mut routed = relayed.clone();
+        routed[0] = (5 << 2) | 2;
+        assert_eq!(parse_meshcore_frame(&routed).unwrap().last_hop(), None);
+    }
+
+    #[test]
+    fn meshcore_discovery_and_trace_frames_are_parsed() {
+        let mut request = vec![(11 << 2) | 2, 0x00, 0x80, 0x04];
+        request.extend_from_slice(&0xdead_beefu32.to_le_bytes());
+        request.extend_from_slice(&0u32.to_le_bytes());
+        let info = parse_meshcore_frame(&request).unwrap();
+        let discover = info.discover.clone().unwrap();
+        assert!(discover.request);
+        assert_eq!(discover.tag, 0xdead_beef);
+        assert_eq!(discover.filter, Some(0x04));
+        assert_eq!(info.last_hop(), None);
+
+        let mut response = vec![(11 << 2) | 2, 0x00, 0x92, (-26i8) as u8];
+        response.extend_from_slice(&0xdead_beefu32.to_le_bytes());
+        response.extend_from_slice(&[0x5a; 32]);
+        let info = parse_meshcore_frame(&response).unwrap();
+        let discover = info.discover.clone().unwrap();
+        assert!(!discover.request);
+        assert_eq!(discover.node_type, Some(2));
+        assert_eq!(discover.snr_quarters, Some(-26));
+        assert_eq!(discover.public_key.as_deref(), Some(&[0x5a; 32][..]));
+        assert_eq!(info.last_hop(), Some(LastHop::Sender("5a".repeat(32))));
+
+        // A trace that reached its second hop was last sent by that hop.
+        let mut trace = vec![(9 << 2) | 2, 0x02, 48, 0xf8];
+        trace.extend_from_slice(&7u32.to_le_bytes());
+        trace.extend_from_slice(&0u32.to_le_bytes());
+        trace.push(0x00);
+        trace.extend_from_slice(&[0x20, 0x30, 0x40]);
+        let info = parse_meshcore_frame(&trace).unwrap();
+        assert_eq!(info.trace.as_ref().unwrap().snr_quarters, [48, -8]);
+        assert_eq!(info.last_hop(), Some(LastHop::Repeater("30".to_owned())));
     }
 
     #[test]
