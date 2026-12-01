@@ -672,6 +672,7 @@ CREATE TABLE IF NOT EXISTS packets (
     rx_rssi INTEGER,
     rx_frequency_error REAL,
     rx_coding_rate INTEGER,
+    rx_sf_tier INTEGER,
     hop_limit INTEGER,
     hop_start INTEGER,
     received_at INTEGER NOT NULL
@@ -698,6 +699,7 @@ CREATE TABLE IF NOT EXISTS packet_receptions (
     rx_rssi INTEGER,
     rx_frequency_error REAL,
     rx_coding_rate INTEGER,
+    rx_sf_tier INTEGER,
     hop_limit INTEGER,
     hop_start INTEGER,
     received_at INTEGER NOT NULL
@@ -762,6 +764,7 @@ CREATE TABLE IF NOT EXISTS messages (
     rx_rssi INTEGER,
     rx_frequency_error REAL,
     rx_coding_rate INTEGER,
+    rx_sf_tier INTEGER,
     hop_limit INTEGER,
     hop_start INTEGER,
     via_mqtt INTEGER NOT NULL,
@@ -832,6 +835,7 @@ CREATE TABLE IF NOT EXISTS raw_frames (
     rx_snr REAL,
     frequency_error REAL,
     coding_rate INTEGER,
+    sf_tier INTEGER,
     frame BLOB NOT NULL,
     frame_len INTEGER NOT NULL,
     route_type INTEGER,
@@ -1233,6 +1237,17 @@ PRAGMA user_version = 12;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version < 17 {
         migrate_v17(connection)?;
+    }
+
+    // Version 18 stores the spreading factor and TIER detector Nexus
+    // 2.8.301+ reports for each LoRa reception (`MeshPacket.rx_sf_tier`).
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 18 {
+        for table in ["packets", "packet_receptions", "messages"] {
+            ensure_column(connection, table, "rx_sf_tier", "INTEGER")?;
+        }
+        ensure_column(connection, "raw_frames", "sf_tier", "INTEGER")?;
+        connection.execute_batch("PRAGMA user_version = 18;")?;
     }
     Ok(())
 }
@@ -1756,15 +1771,15 @@ fn insert_packet(
     let decoded = muxtastic_core::packet::decoded(packet);
     let portnum = decoded.map(|data| data.portnum);
     let bytes = packet_bytes(packet);
-    let (frequency_error, coding_rate) = diagnostics_values(diagnostics);
+    let (frequency_error, coding_rate, sf_tier) = diagnostics_values(diagnostics);
     execute_cached(
         connection,
         "INSERT OR IGNORE INTO packets
          (packet_id, from_num, to_num, relay_node, channel, channel_name, decrypted,
           portnum, bytes, transport, via_mqtt, source, rx_time, rx_snr, rx_rssi,
-          rx_frequency_error, rx_coding_rate, hop_limit, hop_start, received_at)
+          rx_frequency_error, rx_coding_rate, rx_sf_tier, hop_limit, hop_start, received_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                 ?17, ?18, ?19, ?20)",
+                 ?17, ?18, ?19, ?20, ?21)",
         params![
             packet.id as i64,
             packet.from as i64,
@@ -1783,6 +1798,7 @@ fn insert_packet(
             packet.rx_rssi as i64,
             frequency_error,
             coding_rate,
+            sf_tier,
             packet.hop_limit as i64,
             packet.hop_start as i64,
             now,
@@ -1817,16 +1833,16 @@ fn insert_meshtastic_raw(
     let frame_len = frame.len() as i64;
     let payload_name =
         muxtastic_core::packet::portnum(packet).map(|value| portnum_label(value as i64));
-    let (frequency_error, coding_rate) = diagnostics_values(diagnostics);
+    let (frequency_error, coding_rate, sf_tier) = diagnostics_values(diagnostics);
 
     execute_cached(
         connection,
         "INSERT INTO raw_frames
          (kind, source, decrypted, gateway, sequence, channel, rx_time, rx_rssi, rx_snr,
-          frequency_error, coding_rate, frame, frame_len, route_type, payload_type,
+          frequency_error, coding_rate, sf_tier, frame, frame_len, route_type, payload_type,
           route_name, payload_name, path_hex, sender_hash, destination_hash,
           channel_hash, node_name, public_key, received_at)
-         VALUES (3, ?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+         VALUES (3, ?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?14, ?10, ?11,
                  NULL, NULL, NULL, ?12, NULL, NULL, NULL, NULL, NULL, NULL, ?13)",
         params![
             source.as_str(),
@@ -1842,6 +1858,7 @@ fn insert_meshtastic_raw(
             frame_len,
             payload_name,
             now,
+            sf_tier,
         ],
     )?;
     Ok(())
@@ -1867,7 +1884,7 @@ fn insert_reception(
     if packet.id == 0 {
         return Ok(true);
     }
-    let (frequency_error, coding_rate) = diagnostics_values(diagnostics);
+    let (frequency_error, coding_rate, sf_tier) = diagnostics_values(diagnostics);
     let (heard_before, identical): (i64, i64) = connection
         .prepare_cached(
             "SELECT COUNT(*),
@@ -1898,9 +1915,9 @@ fn insert_reception(
         "INSERT INTO packet_receptions
          (packet_id, from_num, to_num, relay_node, channel, channel_name, decrypted,
           receiver, source, via_mqtt, rx_time, rx_snr, rx_rssi, rx_frequency_error,
-          rx_coding_rate, hop_limit, hop_start, received_at)
+          rx_coding_rate, rx_sf_tier, hop_limit, hop_start, received_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                 ?17, ?18)",
+                 ?17, ?18, ?19)",
         params![
             packet.id as i64,
             packet.from as i64,
@@ -1917,6 +1934,7 @@ fn insert_reception(
             packet.rx_rssi as i64,
             frequency_error,
             coding_rate,
+            sf_tier,
             packet.hop_limit as i64,
             packet.hop_start as i64,
             now,
@@ -1956,13 +1974,13 @@ fn insert_reception(
     for sql in [
         "UPDATE packets SET
             source = ?1, rx_time = ?2, rx_snr = ?3, rx_rssi = ?4,
-            rx_frequency_error = ?5, rx_coding_rate = ?6,
+            rx_frequency_error = ?5, rx_coding_rate = ?6, rx_sf_tier = ?14,
             hop_limit = ?7, hop_start = ?8, via_mqtt = ?9,
             channel_name = ?12, decrypted = ?13
          WHERE from_num = ?10 AND packet_id = ?11 AND packet_id > 0 AND source = 'client'",
         "UPDATE messages SET
             source = ?1, rx_time = ?2, rx_snr = ?3, rx_rssi = ?4,
-            rx_frequency_error = ?5, rx_coding_rate = ?6,
+            rx_frequency_error = ?5, rx_coding_rate = ?6, rx_sf_tier = ?14,
             hop_limit = ?7, hop_start = ?8, via_mqtt = ?9,
             channel_name = ?12, decrypted = ?13
          WHERE from_num = ?10 AND packet_id = ?11 AND packet_id > 0 AND source = 'client'",
@@ -1984,6 +2002,7 @@ fn insert_reception(
                 packet.id as i64,
                 channel_name,
                 decrypted as i64,
+                sf_tier,
             ],
         )?;
     }
@@ -2052,15 +2071,15 @@ fn insert_message(
     now: i64,
 ) -> Result<()> {
     let text = String::from_utf8_lossy(&data.payload);
-    let (frequency_error, coding_rate) = diagnostics_values(diagnostics);
+    let (frequency_error, coding_rate, sf_tier) = diagnostics_values(diagnostics);
     execute_cached(
         connection,
         "INSERT OR IGNORE INTO messages
          (packet_id, from_num, to_num, channel, channel_name, decrypted, text, rx_time,
-          rx_snr, rx_rssi, rx_frequency_error, rx_coding_rate, hop_limit, hop_start,
-          via_mqtt, source, received_at)
+          rx_snr, rx_rssi, rx_frequency_error, rx_coding_rate, rx_sf_tier, hop_limit,
+          hop_start, via_mqtt, source, received_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                 ?17)",
+                 ?17, ?18)",
         params![
             packet.id as i64,
             packet.from as i64,
@@ -2074,6 +2093,7 @@ fn insert_message(
             packet.rx_rssi as i64,
             frequency_error,
             coding_rate,
+            sf_tier,
             packet.hop_limit as i64,
             packet.hop_start as i64,
             packet.via_mqtt as i64,
@@ -2084,15 +2104,18 @@ fn insert_message(
     Ok(())
 }
 
-fn diagnostics_values(diagnostics: Option<NexusDiagnostics>) -> (Option<f64>, Option<i64>) {
+fn diagnostics_values(
+    diagnostics: Option<NexusDiagnostics>,
+) -> (Option<f64>, Option<i64>, Option<i64>) {
     diagnostics
         .map(|diagnostics| {
             (
                 diagnostics.frequency_error.map(f64::from),
                 diagnostics.coding_rate.map(i64::from),
+                diagnostics.sf_tier.map(i64::from),
             )
         })
-        .unwrap_or((None, None))
+        .unwrap_or((None, None, None))
 }
 
 fn apply_nodeinfo_packet(
@@ -2394,9 +2417,10 @@ fn apply_raw(connection: &Connection, raw: &RawTunnelFrame, now: i64) -> Result<
          (kind, source, gateway, sequence, channel, rx_time, rx_rssi, rx_snr,
           frequency_error, coding_rate, frame, frame_len, route_type, payload_type,
           route_name, payload_name, path_hex, sender_hash, destination_hash,
-          channel_hash, node_name, public_key, received_at, packet_hash, path_hash_size)
+          channel_hash, node_name, public_key, received_at, packet_hash, path_hash_size,
+          sf_tier)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
         params![
             raw.kind.wire_value() as i64,
             raw.source.as_str(),
@@ -2423,6 +2447,7 @@ fn apply_raw(connection: &Connection, raw: &RawTunnelFrame, now: i64) -> Result<
             now,
             packet_hash,
             path_hash_size,
+            raw.sf_tier.map(i64::from),
         ],
     )?;
 
@@ -2871,7 +2896,7 @@ fn messages(connection: &Connection, channel: Option<&str>, limit: usize) -> Res
                 m.hop_start, m.via_mqtt, m.source, m.received_at,
                 COALESCE(p.reception_count, 0), COALESCE(p.gateway_count, 0),
                 p.best_snr, p.best_rssi, COALESCE(p.relay_node, 0),
-                COALESCE(m.decrypted, 0)
+                COALESCE(m.decrypted, 0), m.rx_sf_tier
          FROM messages m
          LEFT JOIN nodes n ON n.num = m.from_num
          LEFT JOIN packets p ON p.from_num = m.from_num AND p.packet_id = m.packet_id
@@ -2895,6 +2920,7 @@ fn messages(connection: &Connection, channel: Option<&str>, limit: usize) -> Res
             rx_rssi: row.get(9)?,
             rx_frequency_error: row.get(10)?,
             rx_coding_rate: row.get(11)?,
+            rx_sf_tier: row.get(23)?,
             hop_limit: row.get(12)?,
             hop_start: row.get(13)?,
             via_mqtt: row.get::<_, i64>(14)? != 0,
@@ -2934,7 +2960,7 @@ fn meshcore_messages(
 ) -> Result<Vec<Message>> {
     let mut statement = connection.prepare_cached(
         "SELECT id, gateway, rx_time, rx_rssi, rx_snr, frequency_error, coding_rate,
-                frame, source, received_at
+                frame, source, received_at, sf_tier
          FROM raw_frames WHERE kind = 1 AND payload_type = 5
          ORDER BY id DESC LIMIT ?1",
     )?;
@@ -2954,11 +2980,13 @@ fn meshcore_messages(
         let snr: Option<f64> = row.get(4)?;
         let hops = info.path_hashes().len() as i64;
         let received_at: i64 = row.get(9)?;
+        let sf_tier: Option<i64> = row.get(10)?;
         let reception = |info: &MeshCoreInfo| MeshCoreReception {
             received_at,
             gateway_id: format!("!{:08x}", gateway as u32),
             rx_snr: snr,
             rx_rssi: rssi,
+            rx_sf_tier: sf_tier,
             route_name: meshcore_route_name(info.route_type),
             path_hash_size: i64::from(info.path_hash_size),
             path: info
@@ -2978,6 +3006,7 @@ fn meshcore_messages(
             message.rx_snr = snr;
             message.rx_frequency_error = row.get(5)?;
             message.rx_coding_rate = row.get(6)?;
+            message.rx_sf_tier = sf_tier;
             message.source = row.get(8)?;
             message.received_at = received_at;
             message.hop_start = Some(hops);
@@ -3028,6 +3057,7 @@ fn meshcore_messages(
             rx_rssi: rssi,
             rx_frequency_error: row.get(5)?,
             rx_coding_rate: row.get(6)?,
+            rx_sf_tier: sf_tier,
             // MeshCore has no hop limit; the path length is the hops used.
             hop_limit: Some(0),
             hop_start: Some(hops),
@@ -3356,7 +3386,7 @@ fn jraw_stats(
 
 const RECEPTION_COLUMNS: &str = "id, packet_id, from_num, to_num, relay_node, channel,
     receiver, source, via_mqtt, rx_time, rx_snr, rx_rssi, rx_frequency_error,
-    rx_coding_rate, hop_limit, hop_start, received_at, channel_name, decrypted";
+    rx_coding_rate, hop_limit, hop_start, received_at, channel_name, decrypted, rx_sf_tier";
 
 fn reception_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reception> {
     Ok(Reception {
@@ -3374,6 +3404,7 @@ fn reception_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reception> {
         rx_rssi: row.get(11)?,
         rx_frequency_error: row.get(12)?,
         rx_coding_rate: row.get(13)?,
+        rx_sf_tier: row.get(19)?,
         hop_limit: row.get(14)?,
         hop_start: row.get(15)?,
         received_at: row.get(16)?,
@@ -4522,7 +4553,8 @@ fn raw_frame_matches(frame: &RawFrame, needle: &str) -> bool {
 const RAW_FRAME_COLUMNS: &str = "id, kind, source, gateway, sequence, channel, rx_time,
     rx_rssi, rx_snr, frequency_error, coding_rate, frame, frame_len, route_type,
     payload_type, route_name, payload_name, path_hex, sender_hash, destination_hash,
-    channel_hash, node_name, public_key, received_at, COALESCE(decrypted, 0), packet_hash";
+    channel_hash, node_name, public_key, received_at, COALESCE(decrypted, 0), packet_hash,
+    sf_tier";
 
 /// A stored raw frame as listed, with what the known keys and nodes reveal.
 fn raw_frame_from_row(
@@ -4563,6 +4595,7 @@ fn raw_frame_from_row(
         rx_snr,
         frequency_error: row.get(9)?,
         coding_rate: row.get(10)?,
+        sf_tier: row.get(26)?,
         frame_len: row.get(12)?,
         frame_hex: hex(&frame_bytes),
         route_type: row.get(13)?,
@@ -4647,6 +4680,7 @@ fn frame_reception(frame: &RawFrame) -> FrameReception {
         rx_snr: frame.rx_snr,
         rx_rssi: frame.rx_rssi,
         frequency_error: frame.frequency_error,
+        sf_tier: frame.sf_tier,
         route_name: frame.route_name.clone(),
         path_hash_size: frame.path_hash_size,
         path: frame.path.clone(),
@@ -5065,6 +5099,9 @@ pub struct Message {
     pub rx_rssi: Option<i64>,
     pub rx_frequency_error: Option<f64>,
     pub rx_coding_rate: Option<i64>,
+    /// Nexus `rx_sf_tier`: spreading factor in the low nibble, TIER detector
+    /// in the high nibble.
+    pub rx_sf_tier: Option<i64>,
     pub hop_limit: Option<i64>,
     pub hop_start: Option<i64>,
     pub via_mqtt: bool,
@@ -5096,6 +5133,7 @@ pub struct MeshCoreReception {
     pub gateway_id: String,
     pub rx_snr: Option<f64>,
     pub rx_rssi: Option<i64>,
+    pub rx_sf_tier: Option<i64>,
     pub route_name: &'static str,
     pub path_hash_size: i64,
     /// Repeaters the frame passed, in order, with the nodes they match.
@@ -5175,6 +5213,7 @@ pub struct Reception {
     pub rx_rssi: Option<i64>,
     pub rx_frequency_error: Option<f64>,
     pub rx_coding_rate: Option<i64>,
+    pub rx_sf_tier: Option<i64>,
     pub hop_limit: Option<i64>,
     pub hop_start: Option<i64>,
     pub received_at: i64,
@@ -5378,6 +5417,8 @@ pub struct RawFrame {
     pub rx_snr: Option<f64>,
     pub frequency_error: Option<f64>,
     pub coding_rate: Option<i64>,
+    /// Nexus `rx_sf_tier` of the JRAW chunk that carried the frame.
+    pub sf_tier: Option<i64>,
     pub frame_len: i64,
     pub frame_hex: String,
     pub route_type: Option<i64>,
@@ -5445,6 +5486,7 @@ pub struct FrameReception {
     pub rx_snr: Option<f64>,
     pub rx_rssi: Option<i64>,
     pub frequency_error: Option<f64>,
+    pub sf_tier: Option<i64>,
     pub route_name: Option<String>,
     pub path_hash_size: Option<i64>,
     pub path: Vec<HashMatch>,
@@ -5798,6 +5840,7 @@ mod tests {
             Some(NexusDiagnostics {
                 frequency_error: Some(-100.0),
                 coding_rate: Some(2),
+                sf_tier: Some(0x07),
             }),
             DbSource::Physical,
             "!00000001",
@@ -5808,6 +5851,7 @@ mod tests {
             Some(NexusDiagnostics {
                 frequency_error: Some(-50.0),
                 coding_rate: Some(3),
+                sf_tier: Some(0x2B),
             }),
             DbSource::Mqtt,
             "!00000002",
@@ -5836,6 +5880,9 @@ mod tests {
 
         let receptions = db.query_receptions(42, 30).unwrap();
         assert_eq!(receptions.len(), 3);
+        assert_eq!(receptions[0].rx_sf_tier, Some(0x2B));
+        assert_eq!(receptions[1].rx_sf_tier, Some(0x07));
+        assert_eq!(receptions[2].rx_sf_tier, None);
         assert_eq!(receptions[0].receiver, "!00000002");
         assert_eq!(receptions[0].relay_node, 0xABCD_0002);
         assert_eq!(receptions[0].rx_snr, Some(9.0));
@@ -6397,6 +6444,7 @@ mod tests {
             snr: Some(5.0),
             frequency_error: None,
             coding_rate: None,
+            sf_tier: None,
         })))
         .unwrap();
 
@@ -6425,6 +6473,7 @@ mod tests {
             snr: Some(5.0),
             frequency_error: None,
             coding_rate: None,
+            sf_tier: None,
         }))
     }
 
@@ -6855,6 +6904,7 @@ mod tests {
                 snr: Some(5.0),
                 frequency_error: None,
                 coding_rate: None,
+                sf_tier: None,
             }))
         };
         db.apply(raw(RawTunnelKind::MeshCore, advert.clone()))
@@ -6890,6 +6940,7 @@ mod tests {
         let diagnostics = NexusDiagnostics {
             frequency_error: Some(-123.0),
             coding_rate: Some(3),
+            sf_tier: Some(0x1A),
         };
         db.apply(write_with_diagnostics(
             text_packet(12, 42, 0, "diag"),
@@ -6901,6 +6952,7 @@ mod tests {
         let messages = db.query_messages(None, 10).unwrap();
         assert_eq!(messages[0].rx_frequency_error, Some(-123.0));
         assert_eq!(messages[0].rx_coding_rate, Some(3));
+        assert_eq!(messages[0].rx_sf_tier, Some(0x1A));
 
         db.apply(DbWrite::Raw(Box::new(RawTunnelFrame {
             kind: RawTunnelKind::MeshCore,
@@ -6914,12 +6966,14 @@ mod tests {
             snr: Some(5.0),
             frequency_error: Some(-50.0),
             coding_rate: Some(4),
+            sf_tier: Some(0x09),
         })))
         .unwrap();
 
         let raw = db.query_raw_frames(Some(1), 10).unwrap();
         assert_eq!(raw[0].frequency_error, Some(-50.0));
         assert_eq!(raw[0].coding_rate, Some(4));
+        assert_eq!(raw[0].sf_tier, Some(0x09));
     }
 
     #[test]
@@ -6966,7 +7020,7 @@ PRAGMA user_version = 1;
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 18);
         let packets: i64 = connection
             .query_row("SELECT COUNT(*) FROM packets", [], |row| row.get(0))
             .unwrap();
@@ -7015,7 +7069,11 @@ PRAGMA user_version = 1;
             ("nodes", "source"),
             ("raw_frames", "frequency_error"),
             ("raw_frames", "coding_rate"),
+            ("raw_frames", "sf_tier"),
             ("raw_frames", "source"),
+            ("packets", "rx_sf_tier"),
+            ("packet_receptions", "rx_sf_tier"),
+            ("messages", "rx_sf_tier"),
         ] {
             assert!(
                 column_exists(&connection, table, column).unwrap(),

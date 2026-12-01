@@ -167,8 +167,9 @@ jenrnode/{region}/!{gatewayhex}   # type 2: RNode/Reticulum payload
   `jenrnode_raw_uplink`; change the topic roots with `jencore_root_topic` /
   `jenrnode_root_topic`.
 - The feeds fan out to the secondary broker like other uplinks.
-- The Nexus-only `rx_frequency_error` and `rx_coding_rate` fields are not in
-  the upstream protobuf used by Muxtastic, so they are not exposed here.
+- The Nexus-only `rx_frequency_error`, `rx_coding_rate` and `rx_sf_tier`
+  fields are not in the upstream protobuf used by Muxtastic, so they are not
+  exposed here.
 - Inbound raw injection (publishing a raw frame that the mux hands back to the
   node) is not implemented; downlink still uses `mqttClientProxyMessage`.
 

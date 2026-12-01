@@ -215,6 +215,7 @@ file = ""
     assert_eq!(messages[0]["relay_node"], 0xABCD_0004i64);
     assert_eq!(messages[0]["rx_frequency_error"], -123.0);
     assert_eq!(messages[0]["rx_coding_rate"], 3);
+    assert_eq!(messages[0]["rx_sf_tier"], 0x2B);
     assert_eq!(messages[0]["reception_count"], 1);
     assert_eq!(messages[0]["gateway_count"], 1);
     assert_eq!(stats["stats"]["totals"]["mqtt_source"], 0);
@@ -291,6 +292,7 @@ file = ""
     assert_eq!(receptions[0]["relay_node"], 0xABCD_0004i64);
     assert_eq!(receptions[0]["rx_frequency_error"], -123.0);
     assert_eq!(receptions[0]["rx_coding_rate"], 3);
+    assert_eq!(receptions[0]["rx_sf_tier"], 0x2B);
 
     let recent: Value = serde_json::from_str(
         &http_get(web_port, "/api/receptions?limit=10").expect("recent receptions request"),

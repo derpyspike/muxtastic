@@ -127,6 +127,7 @@ pub struct RawTunnelFrame {
     pub snr: Option<f32>,
     pub frequency_error: Option<f32>,
     pub coding_rate: Option<u8>,
+    pub sf_tier: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -151,6 +152,7 @@ struct Partial {
     snr: Option<f32>,
     frequency_error: Option<f32>,
     coding_rate: Option<u8>,
+    sf_tier: Option<u8>,
 }
 
 impl Partial {
@@ -171,6 +173,7 @@ impl Partial {
             snr: rx_snr(packet),
             frequency_error: diagnostics.frequency_error,
             coding_rate: diagnostics.coding_rate,
+            sf_tier: diagnostics.sf_tier,
         }
     }
 
@@ -238,6 +241,7 @@ impl RawTunnelAssembler {
                 snr: rx_snr(packet),
                 frequency_error: diagnostics.frequency_error,
                 coding_rate: diagnostics.coding_rate,
+                sf_tier: diagnostics.sf_tier,
             });
         }
 
@@ -262,6 +266,7 @@ impl RawTunnelAssembler {
         partial.snr = rx_snr(packet);
         partial.frequency_error = diagnostics.frequency_error;
         partial.coding_rate = diagnostics.coding_rate;
+        partial.sf_tier = diagnostics.sf_tier;
         partial.chunks[chunk.index as usize] = Some(chunk.bytes);
 
         let Some(frame) = partial.complete() else {
@@ -281,6 +286,7 @@ impl RawTunnelAssembler {
             snr: partial.snr,
             frequency_error: partial.frequency_error,
             coding_rate: partial.coding_rate,
+            sf_tier: partial.sf_tier,
         };
         self.partials.remove(&key);
         AssemblerResult::Complete(result)
@@ -1032,6 +1038,7 @@ mod tests {
         let diagnostics = NexusDiagnostics {
             frequency_error: Some(-123.0),
             coding_rate: Some(3),
+            sf_tier: Some(0x2B),
         };
         let result = assembler.accept(&packet(jraw(1, 11, 0, 1, b"x")), 0, diagnostics);
         let AssemblerResult::Complete(frame) = result else {
@@ -1039,6 +1046,7 @@ mod tests {
         };
         assert_eq!(frame.frequency_error, Some(-123.0));
         assert_eq!(frame.coding_rate, Some(3));
+        assert_eq!(frame.sf_tier, Some(0x2B));
     }
 
     #[test]

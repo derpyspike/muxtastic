@@ -175,6 +175,13 @@ fn encode_from_radio_with_diagnostics(
     packet_bytes.extend_from_slice(&frequency_error.to_bits().to_le_bytes());
     packet_bytes.extend_from_slice(&varint(64 << 3));
     packet_bytes.extend_from_slice(&varint(u64::from(coding_rate)));
+    // Nexus 2.8.301: a 20-byte jc_path (67), which Muxtastic skips, then
+    // rx_sf_tier (68) = SF11 on TIER detector 2.
+    packet_bytes.extend_from_slice(&varint((67 << 3) | 2));
+    packet_bytes.extend_from_slice(&varint(20));
+    packet_bytes.extend_from_slice(&[0xAA; 20]);
+    packet_bytes.extend_from_slice(&varint(68 << 3));
+    packet_bytes.extend_from_slice(&varint(0x2B));
 
     let mut out = vec![(2 << 3) | 2];
     out.extend_from_slice(&varint(packet_bytes.len() as u64));

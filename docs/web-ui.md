@@ -77,7 +77,7 @@ Limitations:
 
 - Only packets that are decoded on the broker can populate Chat/Nodes;
   encrypted traffic will not produce text.
-- Nexus `Δf`/`CR` are not carried by the standard MQTT mirror (the mux loses the
+- Nexus `Δf`/`CR`/`SF` are not carried by the standard MQTT mirror (the mux loses the
   unknown fields when decoding), so MQTT-sourced receptions show them as
   unavailable. Physical receptions keep the firmware values when present.
 - Raw-frame RSSI/SNR and sequence metadata are not present on the raw feed
@@ -262,11 +262,14 @@ no local node, so the row is hidden.
   breakdown, packets whose transport is `TRANSPORT_INTERNAL` are excluded from
   the aggregate stats.
 - **Chat** — text-message log with sender, channel, timestamps, SNR/RSSI, hops,
-  MQTT markers, the relay node and the Nexus-only `Δf` (Hz) and `CR`
-  diagnostics when the firmware reports them. The relay node is displayed as
+  MQTT markers, the relay node and the Nexus-only `Δf` (Hz), `CR` and `SF`
+  diagnostics when the firmware reports them. `SF` comes from Nexus 2.8.301's
+  `MeshPacket.rx_sf_tier` (tag 68): the spreading factor the packet was heard
+  on, plus `tier N` when a TIER side detector (1-3) caught it instead of the
+  main one. A value outside SF 5-12 / tier 0-3 is shown raw in red. The relay node is displayed as
   its low byte (`0xNN`), matching the firmware's usual 1-byte relay field. When
   a packet was heard, an expandable reception list shows each repeat, including
-  the same gateway more than once, with its own SNR, RSSI, `Δf`, `CR`, relay
+  the same gateway more than once, with its own SNR, RSSI, `Δf`, `CR`, `SF`, relay
   node and hop data. The channel dropdown filters the log and omits opaque/PKI
   channels; the network dropdown shows only Meshtastic messages (including
   bridged `JC:` copies) or only messages decrypted from MeshCore frames.
@@ -464,14 +467,14 @@ Tables:
 
 | Table | Contents |
 |---|---|
-| `packets` | One summary row per Meshtastic packet, deduplicated on `(from_num, packet_id)` when the id is non-zero (id, from/to, relay node, local channel index, resolved `channel_name`, `decrypted` flag, portnum, payload `bytes`, transport, via_mqtt, ingestion `source`, reception/gateway counts, best SNR/RSSI, RF/hops, Nexus `rx_frequency_error`/`rx_coding_rate`, received_at) |
-| `packet_receptions` | One row per reception, including repeats from the same gateway: local channel index, resolved `channel_name`, `decrypted` flag, receiver id, relay node, source, RSSI, SNR, hop data, Nexus `Δf`/`CR` when available, rx_time and received_at |
+| `packets` | One summary row per Meshtastic packet, deduplicated on `(from_num, packet_id)` when the id is non-zero (id, from/to, relay node, local channel index, resolved `channel_name`, `decrypted` flag, portnum, payload `bytes`, transport, via_mqtt, ingestion `source`, reception/gateway counts, best SNR/RSSI, RF/hops, Nexus `rx_frequency_error`/`rx_coding_rate`/`rx_sf_tier`, received_at) |
+| `packet_receptions` | One row per reception, including repeats from the same gateway: local channel index, resolved `channel_name`, `decrypted` flag, receiver id, relay node, source, RSSI, SNR, hop data, Nexus `Δf`/`CR`/`rx_sf_tier` when available, rx_time and received_at |
 | `messages` | Text messages, deduplicated on `(from_num, packet_id)` when the id is non-zero; local channel index, resolved `channel_name`, ingestion source and Nexus diagnostics |
 | `nodes` | Latest known node identity, RF metrics, battery, position, public key and latest ingestion source |
 | `channels` | Global channel index/name fallback |
 | `node_channels` | Per-receiver channel index/name map (since schema v9) |
 | `jraw_nodes` | MeshCore/Reticulum advert nodes, public keys and frame counts (schema v12). Since schema v16 advertised MeshCore nodes are keyed by full public key and keep their advertised `latitude`/`longitude` |
-| `raw_frames` | Reassembled JRAW frames plus Meshtastic packet protobufs, kind/source, gateway, sequence, frame blob, MeshCore header fields, Nexus diagnostics and RF metrics. Since schema v17 MeshCore frames also store `packet_hash` (shared by every copy of a packet) and `path_hash_size` |
+| `raw_frames` | Reassembled JRAW frames plus Meshtastic packet protobufs, kind/source, gateway, sequence, frame blob, MeshCore header fields, Nexus diagnostics and RF metrics. Since schema v17 MeshCore frames also store `packet_hash` (shared by every copy of a packet) and `path_hash_size`. Since schema v18 every row has `sf_tier` (the Nexus `rx_sf_tier` of the JRAW chunk that carried it), as do `packets`, `packet_receptions` and `messages` (`rx_sf_tier`) |
 | `traceroutes` | Traceroute responses with direct `route`/`snr_towards` and back `route_back`/`snr_back` JSON arrays |
 
 The `bytes` column is the decoded payload length (or encrypted payload length

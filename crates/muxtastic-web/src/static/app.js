@@ -334,6 +334,39 @@ function fmtRssi(value) {
   return value == null ? "—" : `${fmtOneDecimal(value)} dBm`;
 }
 
+/**
+ * Nexus `rx_sf_tier` (2.8.301+): spreading factor in the low nibble, TIER
+ * detector in the high nibble (0 = main, 1-3 = side). Out-of-range values are
+ * shown raw and flagged, never dropped.
+ */
+function sfTierInfo(raw) {
+  if (raw == null) return null;
+  const value = Number(raw);
+  const sf = value & 0x0f;
+  const tier = value >> 4;
+  const text = `SF${sf}${tier ? ` · tier ${tier}` : ""}`;
+  if (sf < 5 || sf > 12 || tier > 3) {
+    return {
+      text: `${text} (raw 0x${value.toString(16).padStart(2, "0")})`,
+      bad: true,
+      title: "rx_sf_tier out of range: the SF must be 5-12 and the tier 0-3",
+    };
+  }
+  return {
+    text,
+    bad: false,
+    title: tier ? `received on TIER side detector ${tier} at SF${sf}` : `received on the main detector at SF${sf}`,
+  };
+}
+
+function sfTierElement(tag, className, raw) {
+  const info = sfTierInfo(raw);
+  if (!info) return element(tag, className, "—");
+  const node = element(tag, info.bad ? `${className} bad-value`.trim() : className, info.text);
+  node.title = info.title;
+  return node;
+}
+
 function channelLabel(channel, name) {
   const id = Number(channel);
   if (id === 512) return "PKI";
@@ -1788,6 +1821,7 @@ function renderMessages(messages) {
     if (message.rx_coding_rate != null) {
       meta.appendChild(element("span", "", `CR ${Number(message.rx_coding_rate) + 4}`));
     }
+    if (message.rx_sf_tier != null) meta.appendChild(sfTierElement("span", "", message.rx_sf_tier));
     if (message.region_code != null) {
       const region = element("span", "region-tag");
       region.appendChild(textNode("region "));
@@ -1842,6 +1876,10 @@ function renderMessages(messages) {
         const row = element("div", "chat-path");
         row.appendChild(timeElement("span", "muted", copy.received_at));
         row.appendChild(element("span", "muted", ` · ${gatewayLabel(copy.gateway_id)} · SNR ${fmtSnr(copy.rx_snr)} · RSSI ${fmtRssi(copy.rx_rssi)} · `));
+        if (copy.rx_sf_tier != null) {
+          row.appendChild(sfTierElement("span", "muted", copy.rx_sf_tier));
+          row.appendChild(element("span", "muted", " · "));
+        }
         row.appendChild(meshCorePathElement(copy));
         container.appendChild(row);
       }
@@ -1910,6 +1948,7 @@ function renderReceptions(container, receptions) {
     if (reception.rx_coding_rate != null) {
       meta.appendChild(element("span", "", `CR ${Number(reception.rx_coding_rate) + 4}`));
     }
+    if (reception.rx_sf_tier != null) meta.appendChild(sfTierElement("span", "", reception.rx_sf_tier));
     const receptionHops = hopsInfo(reception.hop_start, reception.hop_limit);
     if (receptionHops) meta.appendChild(hopsElement("span", "", receptionHops, "hops "));
     if (reception.relay_node) meta.appendChild(element("span", "", `relay ${relayId(reception.relay_node)}`));
@@ -2242,7 +2281,7 @@ function meshCoreReceptionsRow(frame, columns) {
   cell.colSpan = columns;
   const table = element("table", "detail-table");
   const head = document.createElement("tr");
-  for (const [label, className] of [["Heard", ""], ["Gateway", ""], ["Source", ""], ["SNR", "num"], ["RSSI", "num"], ["Last hop", ""], ["Path", ""]]) {
+  for (const [label, className] of [["Heard", ""], ["Gateway", ""], ["Source", ""], ["SNR", "num"], ["RSSI", "num"], ["SF", ""], ["Last hop", ""], ["Path", ""]]) {
     head.appendChild(element("th", className, label));
   }
   const thead = document.createElement("thead");
@@ -2258,6 +2297,7 @@ function meshCoreReceptionsRow(frame, columns) {
     line.appendChild(element("td", "muted", copy.source === "mqtt" ? "MQTT" : "PHY"));
     line.appendChild(element("td", "num", fmtSnr(copy.rx_snr)));
     line.appendChild(element("td", "num", fmtRssi(copy.rx_rssi)));
+    line.appendChild(sfTierElement("td", "", copy.sf_tier));
     line.appendChild(lastHopElement(copy.last_hop, "td"));
     line.appendChild(meshCorePathElement(copy, "td"));
     tbody.appendChild(line);
@@ -3254,6 +3294,8 @@ function renderRaw(frames) {
     add("SNR", fmtSnr(frame.rx_snr));
     add("Δf", frame.frequency_error == null ? null : `${Math.round(Number(frame.frequency_error))} Hz`);
     add("CR", frame.coding_rate == null ? null : Number(frame.coding_rate) + 4);
+    const frameSf = sfTierInfo(frame.sf_tier);
+    if (frameSf) add("SF", frameSf.text, frameSf.bad ? frameSf.title : null);
     const frameRxProblem = rxTimeProblem(frame.rx_time, null);
     add("rx time", fmtTime(frame.rx_time), frameRxProblem ? `timestamp ${frameRxProblem}` : null);
     if (frame.public_key) add("public key", `${frame.public_key.slice(0, 16)}…`);
@@ -3311,6 +3353,8 @@ function renderRecentReceptions(receptions) {
     add("RSSI", fmtRssi(reception.rx_rssi));
     add("Δf", reception.rx_frequency_error == null ? null : `${Math.round(Number(reception.rx_frequency_error))} Hz`);
     add("CR", reception.rx_coding_rate == null ? null : Number(reception.rx_coding_rate) + 4);
+    const receptionSf = sfTierInfo(reception.rx_sf_tier);
+    if (receptionSf) add("SF", receptionSf.text, receptionSf.bad ? receptionSf.title : null);
     const receptionHops = hopsInfo(reception.hop_start, reception.hop_limit);
     if (receptionHops) add("hops", receptionHops.text, receptionHops.bad ? receptionHops.title : null);
     const receptionRxProblem = rxTimeProblem(reception.rx_time, reception.received_at);

@@ -201,6 +201,7 @@ fn ingest(db: &Database, topic: &str, payload: &[u8], skip_gateway: Option<&Gate
             snr: None,
             frequency_error: None,
             coding_rate: None,
+            sf_tier: None,
         });
         return;
     }
