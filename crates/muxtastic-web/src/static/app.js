@@ -359,6 +359,30 @@ function sfTierInfo(raw) {
   };
 }
 
+/** Δf, CR and SF of one copy as " · "-separated spans, or null without any. */
+function rxDiagnosticsElement(copy, className = "muted") {
+  const parts = [];
+  if (copy.rx_frequency_error != null) parts.push(element("span", className, `Δf ${Math.round(Number(copy.rx_frequency_error))} Hz`));
+  if (copy.rx_coding_rate != null) parts.push(element("span", className, `CR ${Number(copy.rx_coding_rate) + 4}`));
+  if (copy.rx_sf_tier != null) parts.push(sfTierElement("span", className, copy.rx_sf_tier));
+  if (!parts.length) return null;
+  const wrap = element("span");
+  parts.forEach((part, index) => {
+    if (index) wrap.appendChild(element("span", className, " · "));
+    wrap.appendChild(part);
+  });
+  return wrap;
+}
+
+/** Δf, CR and SF table cells of one copy ("—" when not reported). */
+function rxDiagnosticsCells(copy) {
+  return [
+    element("td", "num", copy.rx_frequency_error == null ? "—" : `${Math.round(Number(copy.rx_frequency_error))} Hz`),
+    element("td", "num", copy.rx_coding_rate == null ? "—" : `${Number(copy.rx_coding_rate) + 4}`),
+    sfTierElement("td", "", copy.rx_sf_tier),
+  ];
+}
+
 function sfTierElement(tag, className, raw) {
   const info = sfTierInfo(raw);
   if (!info) return element(tag, className, "—");
@@ -1124,6 +1148,11 @@ function meshCoreCopyLine(copy, extra) {
   const gateway = element("span", "muted", ` · ${gatewayLabel(copy.gateway_id)} · SNR ${fmtSnr(copy.rx_snr)} · RSSI ${fmtRssi(copy.rx_rssi)}`);
   gateway.title = copy.gateway_id;
   line.appendChild(gateway);
+  const diagnostics = rxDiagnosticsElement(copy);
+  if (diagnostics) {
+    line.appendChild(element("span", "muted", " · "));
+    line.appendChild(diagnostics);
+  }
   if (extra) {
     line.appendChild(textNode(" · "));
     line.appendChild(extra);
@@ -1183,7 +1212,7 @@ function renderMeshCoreTraces(entries) {
       if (entry.responses.length) {
         const table = element("table", "detail-table");
         const head = document.createElement("tr");
-        for (const [label, className] of [["Heard", ""], ["Answering node", ""], ["Type", ""], ["Heard requester at", "num"], ["We heard it at", "num"], ["RSSI", "num"], ["Gateway", ""]]) {
+        for (const [label, className] of [["Heard", ""], ["Answering node", ""], ["Type", ""], ["Heard requester at", "num"], ["We heard it at", "num"], ["RSSI", "num"], ["Δf", "num"], ["CR", "num"], ["SF", ""], ["Gateway", ""]]) {
           head.appendChild(element("th", className, label));
         }
         const thead = document.createElement("thead");
@@ -1202,6 +1231,7 @@ function renderMeshCoreTraces(entries) {
           row.appendChild(element("td", "num", fmtSnr(answer.snr_at_node)));
           row.appendChild(element("td", "num", fmtSnr(answer.rx_snr)));
           row.appendChild(element("td", "num", fmtRssi(answer.rx_rssi)));
+          for (const td of rxDiagnosticsCells(answer)) row.appendChild(td);
           const gateway = element("td", "", gatewayLabel(answer.gateway_id));
           gateway.title = answer.gateway_id;
           row.appendChild(gateway);
@@ -1876,8 +1906,9 @@ function renderMessages(messages) {
         const row = element("div", "chat-path");
         row.appendChild(timeElement("span", "muted", copy.received_at));
         row.appendChild(element("span", "muted", ` · ${gatewayLabel(copy.gateway_id)} · SNR ${fmtSnr(copy.rx_snr)} · RSSI ${fmtRssi(copy.rx_rssi)} · `));
-        if (copy.rx_sf_tier != null) {
-          row.appendChild(sfTierElement("span", "muted", copy.rx_sf_tier));
+        const diagnostics = rxDiagnosticsElement(copy);
+        if (diagnostics) {
+          row.appendChild(diagnostics);
           row.appendChild(element("span", "muted", " · "));
         }
         row.appendChild(meshCorePathElement(copy));
@@ -2281,7 +2312,7 @@ function meshCoreReceptionsRow(frame, columns) {
   cell.colSpan = columns;
   const table = element("table", "detail-table");
   const head = document.createElement("tr");
-  for (const [label, className] of [["Heard", ""], ["Gateway", ""], ["Source", ""], ["SNR", "num"], ["RSSI", "num"], ["SF", ""], ["Last hop", ""], ["Path", ""]]) {
+  for (const [label, className] of [["Heard", ""], ["Gateway", ""], ["Source", ""], ["SNR", "num"], ["RSSI", "num"], ["Δf", "num"], ["CR", "num"], ["SF", ""], ["Last hop", ""], ["Path", ""]]) {
     head.appendChild(element("th", className, label));
   }
   const thead = document.createElement("thead");
@@ -2297,7 +2328,7 @@ function meshCoreReceptionsRow(frame, columns) {
     line.appendChild(element("td", "muted", copy.source === "mqtt" ? "MQTT" : "PHY"));
     line.appendChild(element("td", "num", fmtSnr(copy.rx_snr)));
     line.appendChild(element("td", "num", fmtRssi(copy.rx_rssi)));
-    line.appendChild(sfTierElement("td", "", copy.sf_tier));
+    for (const td of rxDiagnosticsCells(copy)) line.appendChild(td);
     line.appendChild(lastHopElement(copy.last_hop, "td"));
     line.appendChild(meshCorePathElement(copy, "td"));
     tbody.appendChild(line);

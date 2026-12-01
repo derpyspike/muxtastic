@@ -16,8 +16,8 @@ pub use db::{
     HourBucket, JrawNode, JrawStats, LastHopMatch, MeshCoreReception, MeshCoreRelay,
     MeshCoreRelaySample, MeshCoreRelayStats, MeshCoreTraceEntry, Message, MqttGateway, Node,
     NodeCount, NodeName, PacketFilter, PacketFilterOption, PacketFilterOptions, PacketListEntry,
-    PacketRow, RawFilter, RawFilterOptions, RawFrame, Reception, Stats, Totals, TraceCopy,
-    TraceHop, Traceroute,
+    PacketRow, RawFilter, RawFilterOptions, RawFrame, Reception, RxDiagnostics, Stats, Totals,
+    TraceCopy, TraceHop, Traceroute,
 };
 pub use mqtt_source::{run as run_mqtt_source, GatewayFilter};
 pub use server::{

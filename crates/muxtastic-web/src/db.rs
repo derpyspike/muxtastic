@@ -2981,12 +2981,17 @@ fn meshcore_messages(
         let hops = info.path_hashes().len() as i64;
         let received_at: i64 = row.get(9)?;
         let sf_tier: Option<i64> = row.get(10)?;
+        let diagnostics = RxDiagnostics {
+            rx_frequency_error: row.get(5)?,
+            rx_coding_rate: row.get(6)?,
+            rx_sf_tier: sf_tier,
+        };
         let reception = |info: &MeshCoreInfo| MeshCoreReception {
             received_at,
             gateway_id: format!("!{:08x}", gateway as u32),
             rx_snr: snr,
             rx_rssi: rssi,
-            rx_sf_tier: sf_tier,
+            diagnostics,
             route_name: meshcore_route_name(info.route_type),
             path_hash_size: i64::from(info.path_hash_size),
             path: info
@@ -3497,7 +3502,8 @@ fn meshcore_traces(connection: &Connection, limit: usize) -> Result<Vec<MeshCore
     let limit = limit.clamp(1, 500);
     let directory = MeshCoreDirectory::load(connection)?;
     let mut statement = connection.prepare_cached(
-        "SELECT frame, gateway, rx_snr, rx_rssi, received_at FROM raw_frames
+        "SELECT frame, gateway, rx_snr, rx_rssi, received_at,
+                frequency_error, coding_rate, sf_tier FROM raw_frames
          WHERE kind = 1 AND payload_type IN (9, 11)
          ORDER BY id DESC LIMIT ?1",
     )?;
@@ -3513,6 +3519,7 @@ fn meshcore_traces(connection: &Connection, limit: usize) -> Result<Vec<MeshCore
         let rx_snr: Option<f64> = row.get(2)?;
         let rx_rssi: Option<i64> = row.get(3)?;
         let received_at: i64 = row.get(4)?;
+        let diagnostics = RxDiagnostics::from_row(row, 5)?;
         let (key, tag) = if let Some(trace) = &info.trace {
             (format!("trace:{}", hex(&info.packet_hash(&frame))), trace.tag)
         } else if let Some(discover) = &info.discover {
@@ -3553,6 +3560,7 @@ fn meshcore_traces(connection: &Connection, limit: usize) -> Result<Vec<MeshCore
                     gateway_id,
                     rx_snr,
                     rx_rssi,
+                    diagnostics,
                     snrs: trace
                         .snr_quarters
                         .iter()
@@ -3570,6 +3578,7 @@ fn meshcore_traces(connection: &Connection, limit: usize) -> Result<Vec<MeshCore
                         gateway_id,
                         rx_snr,
                         rx_rssi,
+                        diagnostics,
                         filter: discover.filter.map(i64::from),
                     },
                 );
@@ -3586,6 +3595,7 @@ fn meshcore_traces(connection: &Connection, limit: usize) -> Result<Vec<MeshCore
                         gateway_id,
                         rx_snr,
                         rx_rssi,
+                        diagnostics,
                         node,
                         node_type: discover.node_type.map(i64::from),
                         snr_at_node: discover.snr_quarters.map(|quarters| f64::from(quarters) / 4.0),
@@ -4679,8 +4689,11 @@ fn frame_reception(frame: &RawFrame) -> FrameReception {
         source: frame.source.clone(),
         rx_snr: frame.rx_snr,
         rx_rssi: frame.rx_rssi,
-        frequency_error: frame.frequency_error,
-        sf_tier: frame.sf_tier,
+        diagnostics: RxDiagnostics {
+            rx_frequency_error: frame.frequency_error,
+            rx_coding_rate: frame.coding_rate,
+            rx_sf_tier: frame.sf_tier,
+        },
         route_name: frame.route_name.clone(),
         path_hash_size: frame.path_hash_size,
         path: frame.path.clone(),
@@ -5126,6 +5139,30 @@ pub struct Message {
     pub region: Option<String>,
 }
 
+/// Nexus receive diagnostics of one copy of a MeshCore frame, serialized
+/// with the same names Meshtastic receptions use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct RxDiagnostics {
+    /// Frequency error in Hz.
+    pub rx_frequency_error: Option<f64>,
+    /// Raw coding rate (1-7); the displayed denominator is raw + 4.
+    pub rx_coding_rate: Option<i64>,
+    /// Spreading factor (low nibble) and TIER detector (high nibble).
+    pub rx_sf_tier: Option<i64>,
+}
+
+impl RxDiagnostics {
+    /// Read from three consecutive `frequency_error, coding_rate, sf_tier`
+    /// columns starting at `first`.
+    fn from_row(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            rx_frequency_error: row.get(first)?,
+            rx_coding_rate: row.get(first + 1)?,
+            rx_sf_tier: row.get(first + 2)?,
+        })
+    }
+}
+
 /// One MeshCore frame carrying a chat message.
 #[derive(Debug, Clone, Serialize)]
 pub struct MeshCoreReception {
@@ -5133,7 +5170,8 @@ pub struct MeshCoreReception {
     pub gateway_id: String,
     pub rx_snr: Option<f64>,
     pub rx_rssi: Option<i64>,
-    pub rx_sf_tier: Option<i64>,
+    #[serde(flatten)]
+    pub diagnostics: RxDiagnostics,
     pub route_name: &'static str,
     pub path_hash_size: i64,
     /// Repeaters the frame passed, in order, with the nodes they match.
@@ -5485,8 +5523,8 @@ pub struct FrameReception {
     pub source: String,
     pub rx_snr: Option<f64>,
     pub rx_rssi: Option<i64>,
-    pub frequency_error: Option<f64>,
-    pub sf_tier: Option<i64>,
+    #[serde(flatten)]
+    pub diagnostics: RxDiagnostics,
     pub route_name: Option<String>,
     pub path_hash_size: Option<i64>,
     pub path: Vec<HashMatch>,
@@ -5520,6 +5558,8 @@ pub struct TraceCopy {
     pub gateway_id: String,
     pub rx_snr: Option<f64>,
     pub rx_rssi: Option<i64>,
+    #[serde(flatten)]
+    pub diagnostics: RxDiagnostics,
     /// SNR in dB each hop measured so far, in route order.
     pub snrs: Vec<f64>,
     pub last_hop: Option<LastHopMatch>,
@@ -5531,6 +5571,8 @@ pub struct DiscoverRequest {
     pub gateway_id: String,
     pub rx_snr: Option<f64>,
     pub rx_rssi: Option<i64>,
+    #[serde(flatten)]
+    pub diagnostics: RxDiagnostics,
     /// Node types asked for, as a bit set (`1 << type`).
     pub filter: Option<i64>,
 }
@@ -5541,6 +5583,8 @@ pub struct DiscoverResponse {
     pub gateway_id: String,
     pub rx_snr: Option<f64>,
     pub rx_rssi: Option<i64>,
+    #[serde(flatten)]
+    pub diagnostics: RxDiagnostics,
     /// The answering node, matched by its public key.
     pub node: Option<HashMatch>,
     pub node_type: Option<i64>,
@@ -6471,9 +6515,9 @@ mod tests {
             rx_time: 100,
             rssi: Some(-60),
             snr: Some(5.0),
-            frequency_error: None,
-            coding_rate: None,
-            sf_tier: None,
+            frequency_error: Some(-321.0),
+            coding_rate: Some(1),
+            sf_tier: Some(0x1A),
         }))
     }
 
@@ -6754,6 +6798,27 @@ mod tests {
         assert_eq!(round.responses[0].snr_at_node, Some(5.0));
         let traced = traces.iter().find(|entry| entry.kind == "trace").unwrap();
         assert_eq!(traced.route.len(), 2);
+
+        // Every copy view carries Δf, CR and SF, under the names Meshtastic
+        // receptions use.
+        let expected = RxDiagnostics {
+            rx_frequency_error: Some(-321.0),
+            rx_coding_rate: Some(1),
+            rx_sf_tier: Some(0x1A),
+        };
+        assert!(message.receptions.iter().all(|copy| copy.diagnostics == expected));
+        assert!(meshcore[0]
+            .meshcore_receptions
+            .iter()
+            .all(|copy| copy.diagnostics == expected));
+        assert_eq!(meshcore[0].meshcore_receptions.len(), 3);
+        assert_eq!(traced.copies[0].diagnostics, expected);
+        assert_eq!(round.requests[0].diagnostics, expected);
+        assert_eq!(round.responses[0].diagnostics, expected);
+        let json = serde_json::to_value(&meshcore[0].meshcore_receptions[0]).unwrap();
+        assert_eq!(json["rx_frequency_error"], -321.0);
+        assert_eq!(json["rx_coding_rate"], 1);
+        assert_eq!(json["rx_sf_tier"], 0x1A);
         assert_eq!(traced.copies[0].snrs, [12.0]);
 
         // Last hops seen by the gateway: Rep One relayed the message once and

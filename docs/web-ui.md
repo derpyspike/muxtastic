@@ -189,7 +189,14 @@ packet.) The migration fills it in for frames already stored.
 The **Packets** tab lists each MeshCore packet once, at the time it was first
 heard, with how many copies were heard by how many gateways and the best SNR
 and RSSI among them. Opening the `N×` cell lists every copy with its time,
-gateway, source, SNR, RSSI, last hop and path.
+gateway, source, SNR, RSSI, Nexus `Δf`, `CR` and `SF`, last hop and path.
+
+Every per-copy MeshCore view shows the Nexus receive diagnostics of that copy
+next to SNR and RSSI: the copies under a MeshCore chat message, the `N×` copy
+list, trace copies and discovery requests/answers on the Traces tab. They come
+from the JRAW chunk that carried the frame and use the same JSON names as
+Meshtastic receptions (`rx_frequency_error`, `rx_coding_rate`, `rx_sf_tier`);
+`—` means the firmware did not report the value.
 
 The **last hop** is the node a copy was heard from: the last repeater of a
 flood path, the sender itself when no repeater relayed it (adverts, frames that
