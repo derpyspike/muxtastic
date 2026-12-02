@@ -25,7 +25,8 @@ const state = {
   mapMeshtastic: true,
   mapMeshCore: true,
   mapMaxAge: "",
-  mapRole: "",
+  /** Role tick-box keys (`mt:<role>`, `mc:<type>`) the viewer unticked. */
+  mapHiddenRoles: new Set(),
   mapChannel: "",
   mapSf: "",
   mapVia: "",
@@ -2877,21 +2878,36 @@ function mapSfKey(raw) {
   return raw == null ? "none" : String(Number(raw) & 0x0f);
 }
 
-/** Whether an entry passes the role, channel, SF and via filters. */
+/** Role tick-box key: a Meshtastic role or a MeshCore type ("none" when unknown). */
+function mapRoleKey(entry) {
+  return entry.network === "meshtastic" ? `mt:${entry.role ?? "none"}` : `mc:${entry.type ?? "none"}`;
+}
+
+function mapRoleLabel(key) {
+  const [network, value] = key.split(":");
+  if (network === "mt") return value === "none" ? "Role unknown" : nodeRoleLabel(Number(value));
+  return value === "none" ? "Type unknown" : meshCoreNodeTypeLabel(Number(value));
+}
+
+/** Tick boxes follow the legend's color groups, then the role number. */
+function mapRoleOrder(key) {
+  const [network, value] = key.split(":");
+  const number = value === "none" ? 99 : Number(value);
+  const entry = network === "mt" ? { network: "meshtastic", role: value === "none" ? null : number } : { network: "meshcore", type: value === "none" ? null : number };
+  const groups = network === "mt" ? MT_ROLE_GROUPS : MC_TYPE_GROUPS;
+  return groups.indexOf(mapEntryGroup(entry)) * 100 + number;
+}
+
+/**
+ * JenCore converted contacts appear as Meshtastic nodes with "(JC)" in their
+ * name; they are MeshCore nodes, so the Meshtastic map leaves them out.
+ */
+function isJenCoreContact(node) {
+  return `${node.long_name || ""} ${node.short_name || ""}`.includes("(JC)");
+}
+
+/** Whether an entry passes the channel, SF and via filters (roles are tick boxes). */
 function mapEntryMatches(entry) {
-  const role = state.mapRole;
-  if (role) {
-    const [network, value] = role.split(":");
-    if (network === "mt") {
-      if (entry.network !== "meshtastic") return false;
-      if (value === "forwarding") {
-        if (!mapEntryForwards(entry)) return false;
-      } else if (String(entry.role ?? "none") !== value) return false;
-    } else {
-      if (entry.network !== "meshcore") return false;
-      if (String(entry.type ?? "none") !== value) return false;
-    }
-  }
   if (state.mapChannel) {
     if (entry.network !== "meshtastic" || entry.channelKey !== state.mapChannel) return false;
   }
@@ -2903,33 +2919,18 @@ function mapEntryMatches(entry) {
   return true;
 }
 
-/** Fill the role, channel and SF filters from every node fetched. */
+/** Fill the channel and SF filters from every node fetched. */
 function populateMapFilters(all) {
-  const roles = new Map();
   const channels = new Map();
   const sfs = new Map();
-  let forwarding = false;
   for (const entry of all) {
-    if (entry.network === "meshtastic") {
-      const value = String(entry.role ?? "none");
-      roles.set(`mt:${value}`, `Meshtastic · ${entry.role == null ? "role unknown" : nodeRoleLabel(entry.role)}`);
-      if (mapEntryForwards(entry)) forwarding = true;
-      if (entry.channelKey) channels.set(entry.channelKey, entry.channelLabel);
-    } else {
-      const value = String(entry.type ?? "none");
-      roles.set(`mc:${value}`, `MeshCore · ${entry.type == null ? "type unknown" : meshCoreNodeTypeLabel(entry.type)}`);
-    }
+    if (entry.network === "meshtastic" && entry.channelKey) channels.set(entry.channelKey, entry.channelLabel);
     const key = mapSfKey(entry.sf);
     if (!sfs.has(key)) {
       const info = sfTierInfo(entry.sf);
       sfs.set(key, info ? `SF${key}${info.bad && (Number(key) < 5 || Number(key) > 12) ? " (invalid)" : ""}` : "SF not known");
     }
   }
-  const roleOptions = [...roles.entries()]
-    .map(([value, label]) => ({ value, label }))
-    .sort((left, right) => left.label.localeCompare(right.label));
-  if (forwarding) roleOptions.unshift({ value: "mt:forwarding", label: "Meshtastic · all routers & repeaters" });
-  syncSelect($("map-role"), "All roles and types", roleOptions, state.mapRole);
   syncSelect(
     $("map-channel"),
     "All channels",
@@ -2948,31 +2949,76 @@ function populateMapFilters(all) {
   );
 }
 
-/** Legend of the colors in use, with how many placed markers have each. */
-function renderMapLegend(placed) {
+/**
+ * One tick box per Meshtastic role and MeshCore type present, colored like
+ * its markers. The count is how many would be on the map with that box
+ * ticked, so an unticked role still shows what it hides.
+ */
+function renderMapRoleBoxes(roleKeys, counts) {
   const legend = $("map-legend");
+  const keys = [...roleKeys].sort((left, right) => mapRoleOrder(left) - mapRoleOrder(right));
+  const signature = JSON.stringify([keys, keys.map((key) => counts.get(key) || 0), [...state.mapHiddenRoles].sort(), state.mapMeshtastic, state.mapMeshCore]);
+  if (legend.dataset.signature === signature) return;
+  legend.dataset.signature = signature;
+  const focused = document.activeElement && legend.contains(document.activeElement) ? document.activeElement.dataset.key : null;
   legend.replaceChildren();
-  const add = (title, groups, network) => {
-    const counts = new Map();
-    for (const entry of placed) {
-      if (entry.network !== network) continue;
-      const group = mapEntryGroup(entry);
-      counts.set(group.key, (counts.get(group.key) || 0) + 1);
+
+  const setHidden = (list, hidden) => {
+    for (const key of list) {
+      if (hidden) state.mapHiddenRoles.add(key);
+      else state.mapHiddenRoles.delete(key);
     }
-    const block = element("span", "map-legend-group");
+    refreshActive(true);
+  };
+  const shortcut = (label, title, action) => {
+    const button = element("button", "link-button", label);
+    button.type = "button";
+    button.title = title;
+    button.addEventListener("click", action);
+    return button;
+  };
+  const add = (title, prefix, groups) => {
+    const own = keys.filter((key) => key.startsWith(prefix));
+    if (!own.length) return;
+    const block = element("div", "map-legend-group");
     block.appendChild(element("b", "", `${title}:`));
-    for (const group of groups) {
-      const item = element("span", counts.get(group.key) ? "" : "muted");
+    for (const key of own) {
+      const [network, value] = key.split(":");
+      const group = network === "mt"
+        ? mtRoleGroup(value === "none" ? null : Number(value))
+        : mcTypeGroup(value === "none" ? null : Number(value));
+      const label = element("label", `toggle map-role${counts.get(key) ? "" : " muted"}`);
+      const box = element("input");
+      box.type = "checkbox";
+      box.checked = !state.mapHiddenRoles.has(key);
+      box.dataset.key = key;
+      box.addEventListener("change", () => setHidden([key], !box.checked));
+      label.appendChild(box);
       const dot = element("span", "map-dot");
       dot.style.background = group.color;
-      item.appendChild(dot);
-      item.appendChild(textNode(` ${group.label} ${counts.get(group.key) || 0}`));
-      block.appendChild(item);
+      label.appendChild(dot);
+      label.appendChild(textNode(` ${mapRoleLabel(key)} ${counts.get(key) || 0}`));
+      block.appendChild(label);
+      if (focused === key) setTimeout(() => box.focus({ preventScroll: true }));
     }
+    const actions = element("span", "map-legend-actions");
+    actions.appendChild(shortcut("all", `Show every ${title} role`, () => setHidden(own, false)));
+    actions.appendChild(shortcut("none", `Hide every ${title} role`, () => setHidden(own, true)));
+    if (prefix === "mt:") {
+      actions.appendChild(shortcut("routers & repeaters", "Only Router, Router client, Repeater and Router late", () => {
+        for (const key of own) {
+          const value = key.split(":")[1];
+          if (value !== "none" && MT_FORWARDING_ROLES.includes(Number(value))) state.mapHiddenRoles.delete(key);
+          else state.mapHiddenRoles.add(key);
+        }
+        refreshActive(true);
+      }));
+    }
+    block.appendChild(actions);
     legend.appendChild(block);
   };
-  if (state.mapMeshtastic) add("Meshtastic", MT_ROLE_GROUPS, "meshtastic");
-  if (state.mapMeshCore) add("MeshCore", MC_TYPE_GROUPS, "meshcore");
+  if (state.mapMeshtastic) add("Meshtastic", "mt:", MT_ROLE_GROUPS);
+  if (state.mapMeshCore) add("MeshCore", "mc:", MC_TYPE_GROUPS);
 }
 
 /**
@@ -2981,8 +3027,13 @@ function renderMapLegend(placed) {
  */
 function mapEntries(nodes, meshCoreNodes) {
   const all = [];
+  let jenCore = 0;
   if (state.mapMeshtastic) {
     for (const node of nodes) {
+      if (isJenCoreContact(node)) {
+        jenCore += 1;
+        continue;
+      }
       all.push({
         entry: {
           key: `mt:${node.num}`, network: "meshtastic", name: nodeLabel(node), id: shortId(node.num), num: node.num,
@@ -3013,15 +3064,25 @@ function mapEntries(nodes, meshCoreNodes) {
   const placed = [];
   const invalid = [];
   let without = 0;
+  let unticked = 0;
+  const roleKeys = new Set(all.map((item) => mapRoleKey(item.entry)));
+  const roleCounts = new Map();
   const cutoff = state.mapMaxAge ? Date.now() / 1000 - Number(state.mapMaxAge) : 0;
   for (const { entry, position } of all) {
     if (cutoff && Number(entry.lastHeard) < cutoff) continue;
     if (!mapEntryMatches(entry)) continue;
+    const roleKey = mapRoleKey(entry);
+    if (position.state === "ok") roleCounts.set(roleKey, (roleCounts.get(roleKey) || 0) + 1);
+    if (state.mapHiddenRoles.has(roleKey)) {
+      unticked += 1;
+      continue;
+    }
     if (position.state === "ok") placed.push({ ...entry, lat: Number(position.latitude), lon: Number(position.longitude), text: position.text });
     else if (position.state === "invalid") invalid.push(`${entry.name} (${position.text})`);
     else without += 1;
   }
-  return { placed, invalid, without };
+  renderMapRoleBoxes(roleKeys, roleCounts);
+  return { placed, invalid, without, jenCore };
 }
 
 function mapPopup(entry) {
@@ -3111,7 +3172,7 @@ async function loadMap(run) {
     state.mapMeshCore ? fetchJson(run, "/api/jraw-nodes?kind=1&limit=2000") : [],
   ]);
   if (nodes.length) setNodeNames(nodes);
-  const { placed, invalid, without } = mapEntries(nodes, meshCoreNodes);
+  const { placed, invalid, without, jenCore } = mapEntries(nodes, meshCoreNodes);
   // Markers are only rebuilt when a node appears, disappears, moves or is
   // renamed, so an open popup survives ordinary polls.
   const shape = placed.map((entry) => [entry.key, entry.lat, entry.lon, entry.name, entry.type ?? null, entry.role ?? null]);
@@ -3119,8 +3180,8 @@ async function loadMap(run) {
   if (!rebuilt) mapView.entries = new Map(placed.map((entry) => [entry.key, entry]));
   mapView.map.invalidateSize();
 
-  renderMapLegend(placed);
-  $("map-count").textContent = `${placed.length} on the map · ${without} without a position`;
+  $("map-count").textContent = `${placed.length} on the map · ${without} without a position` +
+    (jenCore ? ` · ${jenCore} JenCore (JC) contacts left out` : "");
   const bad = $("map-invalid");
   bad.hidden = !invalid.length;
   bad.textContent = `${invalid.length} with an invalid position`;
@@ -3913,7 +3974,6 @@ function bind() {
   }
   for (const [id, key] of [
     ["map-max-age", "mapMaxAge"],
-    ["map-role", "mapRole"],
     ["map-channel", "mapChannel"],
     ["map-sf", "mapSf"],
     ["map-via", "mapVia"],

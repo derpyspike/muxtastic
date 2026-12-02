@@ -221,12 +221,21 @@ out to a continent.
 Meshtastic markers are colored by role group (client, client mute, router,
 router late, repeater, tracker/sensor/TAK, unknown) and MeshCore markers by
 advertised type (repeater, room, companion/other), in two palettes that share
-no color; a legend under the toolbar counts the markers of each color.
-Forwarding nodes (Meshtastic routers and repeaters, MeshCore repeaters and
-rooms) are drawn slightly larger. The toolbar filters by:
+no color. Forwarding nodes (Meshtastic routers and repeaters, MeshCore
+repeaters and rooms) are drawn slightly larger.
 
-- **role or type** — any single Meshtastic role or MeshCore type, or
-  "all routers & repeaters" (Router, Router client, Repeater, Router late);
+Under the toolbar every Meshtastic role and MeshCore type present has a tick
+box with its marker color and how many nodes of it would be on the map with
+the other filters applied (so an unticked role still shows what it hides).
+Each network has "all" and "none" shortcuts; Meshtastic also has "routers &
+repeaters" (Router, Router client, Repeater, Router late only).
+
+Meshtastic nodes with `(JC)` in their long or short name are JenCore
+converted contacts (MeshCore nodes) and are always left off the map; the
+toolbar says how many were left out. The Nodes tab still lists them.
+
+The toolbar also filters by:
+
 - **channel** — the last channel a Meshtastic node was heard on (MeshCore
   nodes have none, so they are hidden while a channel is picked);
 - **SF** — the node's own spreading factor (see Nodes), or "SF not known";
