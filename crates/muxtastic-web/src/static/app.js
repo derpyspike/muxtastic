@@ -25,6 +25,14 @@ const state = {
   mapMeshtastic: true,
   mapMeshCore: true,
   mapMaxAge: "",
+  mapRole: "",
+  mapChannel: "",
+  mapSf: "",
+  mapVia: "",
+  receptionsView: "live",
+  matrixLimit: "100",
+  matrixMqtt: true,
+  matrixDiag: false,
   statsFamily: "mt",
   jrawPayload: "",
   jrawRoute: "",
@@ -2507,6 +2515,14 @@ async function loadChat(run) {
   renderIfChanged("chat", messages, `${channel}|${state.chatNetwork}`, () => renderMessages(messages));
 }
 
+/** A node's own SF (from direct receptions), with when it was heard. */
+function nodeSfElement(tag, raw, heardAt) {
+  const node = sfTierElement(tag, "", raw);
+  if (raw != null && heardAt) node.title = `${node.title}; heard directly ${fmtTime(heardAt)}`;
+  else if (raw == null) node.title = "no packet with an SF heard directly (0 hops) from this node yet";
+  return node;
+}
+
 function nodeRoleLabel(role) {
   return ROLE_NAMES[role] || (role == null ? "—" : `Role ${role}`);
 }
@@ -2534,6 +2550,7 @@ function nodeSortValue(node, key) {
     }
     case "snr": return sortNumber(node.snr);
     case "hops": return sortNumber(usedHops(node));
+    case "sf": return node.sf_tier == null ? Number.NEGATIVE_INFINITY : (Number(node.sf_tier) & 0x0f) * 16 + (Number(node.sf_tier) >> 4);
     case "battery": return sortNumber(node.battery_level);
     case "role": return nodeRoleLabel(node.role).toLowerCase();
     case "hardware": return (node.hardware || "").toLowerCase();
@@ -2628,7 +2645,7 @@ function renderNodes() {
   if (!nodes.length) {
     const row = document.createElement("tr");
     const cell = element("td", "muted", state.nodes.length ? "No matching nodes." : "No nodes heard yet.");
-    cell.colSpan = 11;
+    cell.colSpan = 12;
     row.appendChild(cell);
     body.appendChild(row);
     return;
@@ -2655,6 +2672,7 @@ function renderNodes() {
     row.appendChild(element("td", "num", fmtSnr(node.snr)));
     const hops = hopsInfo(node.hop_start, node.hop_limit);
     row.appendChild(hops ? hopsElement("td", "num", hops) : element("td", "num", "—"));
+    row.appendChild(nodeSfElement("td", node.sf_tier, node.sf_heard_at));
     row.appendChild(element("td", "num", node.battery_level == null ? "—" : `${node.battery_level}%`));
     row.appendChild(element("td", "", nodeRoleLabel(node.role)));
     row.appendChild(element("td", "muted", node.hardware || "—"));
@@ -2716,6 +2734,7 @@ function jrawSortValue(node, key) {
     case "name": return node.name ? node.name.toLowerCase() : null;
     case "hash": return node.node_hash;
     case "type": return node.kind === 1 && node.node_type == null ? null : jrawNodeTypeLabel(node).toLowerCase();
+    case "sf": return node.sf_tier == null ? null : (Number(node.sf_tier) & 0x0f) * 16 + (Number(node.sf_tier) >> 4);
     case "gateway": return (node.gateway_name || node.gateway_id || "").toLowerCase();
     case "frames": return Number(node.frames);
     case "first_heard": return Number(node.first_heard);
@@ -2749,7 +2768,7 @@ function renderJrawNodes() {
   if (!nodes.length) {
     const row = document.createElement("tr");
     const cell = element("td", "muted", "No nodes heard yet.");
-    cell.colSpan = 9;
+    cell.colSpan = 10;
     row.appendChild(cell);
     body.appendChild(row);
     return;
@@ -2764,6 +2783,7 @@ function renderJrawNodes() {
     hash.title = node.node_hash;
     row.appendChild(hash);
     row.appendChild(element("td", "", jrawNodeTypeLabel(node)));
+    row.appendChild(node.kind === 1 ? nodeSfElement("td", node.sf_tier) : element("td", "muted", "—"));
     row.appendChild(element("td", "", node.gateway_name || node.gateway_id));
     row.appendChild(element("td", "num", fmtNum(node.frames)));
     row.appendChild(timeElement("td", "", node.first_heard));
@@ -2805,45 +2825,201 @@ function loadLeaflet() {
   return leafletLoading;
 }
 
-const MAP_COLORS = { meshtastic: "#a6e3a1", repeater: "#89b4fa", room: "#cba6f7", meshcore: "#fab387" };
+/**
+ * Map colors. Meshtastic nodes are colored by role group, MeshCore nodes by
+ * advertised type; the two palettes do not share a color.
+ */
+const MT_ROLE_GROUPS = [
+  { key: "client", label: "Client", roles: [0, 8, 12], color: "#a6e3a1" },
+  { key: "mute", label: "Client mute", roles: [1], color: "#94e2d5" },
+  { key: "router", label: "Router", roles: [2, 3], color: "#f38ba8" },
+  { key: "late", label: "Router late", roles: [11], color: "#f9e2af" },
+  { key: "repeater", label: "Repeater", roles: [4], color: "#f5c2e7" },
+  { key: "tracker", label: "Tracker / sensor / TAK", roles: [5, 6, 7, 9, 10], color: "#89dceb" },
+  { key: "other", label: "Role unknown", roles: [], color: "#9399b2" },
+];
+const MC_TYPE_GROUPS = [
+  { key: "repeater", label: "Repeater", color: "#89b4fa" },
+  { key: "room", label: "Room", color: "#cba6f7" },
+  { key: "other", label: "Companion / other", color: "#fab387" },
+];
+/** Meshtastic roles that forward packets: Router, Router client, Repeater, Router late. */
+const MT_FORWARDING_ROLES = [2, 3, 4, 11];
 const mapView = { map: null, markers: null, entries: new Map(), fitted: false };
 
-function mapEntryColor(entry) {
-  if (entry.network === "meshtastic") return MAP_COLORS.meshtastic;
-  if (entry.type === 2) return MAP_COLORS.repeater;
-  if (entry.type === 3) return MAP_COLORS.room;
-  return MAP_COLORS.meshcore;
+function mtRoleGroup(role) {
+  if (role == null) return MT_ROLE_GROUPS[MT_ROLE_GROUPS.length - 1];
+  return MT_ROLE_GROUPS.find((group) => group.roles.includes(Number(role))) || MT_ROLE_GROUPS[MT_ROLE_GROUPS.length - 1];
 }
 
-/** Everything with a position, plus what could not be placed and why. */
-function mapEntries(nodes, meshCoreNodes) {
-  const placed = [];
-  const invalid = [];
-  let without = 0;
-  const cutoff = state.mapMaxAge ? Date.now() / 1000 - Number(state.mapMaxAge) : 0;
-  const consider = (entry, position) => {
-    if (cutoff && Number(entry.lastHeard) < cutoff) return;
-    if (position.state === "ok") placed.push({ ...entry, lat: Number(position.latitude), lon: Number(position.longitude), text: position.text });
-    else if (position.state === "invalid") invalid.push(`${entry.name} (${position.text})`);
-    else without += 1;
+function mcTypeGroup(type) {
+  if (type === 2) return MC_TYPE_GROUPS[0];
+  if (type === 3) return MC_TYPE_GROUPS[1];
+  return MC_TYPE_GROUPS[2];
+}
+
+function mapEntryGroup(entry) {
+  return entry.network === "meshtastic" ? mtRoleGroup(entry.role) : mcTypeGroup(entry.type);
+}
+
+function mapEntryColor(entry) {
+  return mapEntryGroup(entry).color;
+}
+
+function mapEntryForwards(entry) {
+  return entry.network === "meshtastic"
+    ? entry.role != null && MT_FORWARDING_ROLES.includes(Number(entry.role))
+    : entry.type === 2 || entry.type === 3;
+}
+
+/** SF filter value of an entry: the SF nibble, or "none". */
+function mapSfKey(raw) {
+  return raw == null ? "none" : String(Number(raw) & 0x0f);
+}
+
+/** Whether an entry passes the role, channel, SF and via filters. */
+function mapEntryMatches(entry) {
+  const role = state.mapRole;
+  if (role) {
+    const [network, value] = role.split(":");
+    if (network === "mt") {
+      if (entry.network !== "meshtastic") return false;
+      if (value === "forwarding") {
+        if (!mapEntryForwards(entry)) return false;
+      } else if (String(entry.role ?? "none") !== value) return false;
+    } else {
+      if (entry.network !== "meshcore") return false;
+      if (String(entry.type ?? "none") !== value) return false;
+    }
+  }
+  if (state.mapChannel) {
+    if (entry.network !== "meshtastic" || entry.channelKey !== state.mapChannel) return false;
+  }
+  if (state.mapSf && mapSfKey(entry.sf) !== state.mapSf) return false;
+  if (state.mapVia && entry.network === "meshtastic") {
+    if (state.mapVia === "mqtt" && !entry.viaMqtt) return false;
+    if (state.mapVia === "lora" && entry.viaMqtt) return false;
+  }
+  return true;
+}
+
+/** Fill the role, channel and SF filters from every node fetched. */
+function populateMapFilters(all) {
+  const roles = new Map();
+  const channels = new Map();
+  const sfs = new Map();
+  let forwarding = false;
+  for (const entry of all) {
+    if (entry.network === "meshtastic") {
+      const value = String(entry.role ?? "none");
+      roles.set(`mt:${value}`, `Meshtastic · ${entry.role == null ? "role unknown" : nodeRoleLabel(entry.role)}`);
+      if (mapEntryForwards(entry)) forwarding = true;
+      if (entry.channelKey) channels.set(entry.channelKey, entry.channelLabel);
+    } else {
+      const value = String(entry.type ?? "none");
+      roles.set(`mc:${value}`, `MeshCore · ${entry.type == null ? "type unknown" : meshCoreNodeTypeLabel(entry.type)}`);
+    }
+    const key = mapSfKey(entry.sf);
+    if (!sfs.has(key)) {
+      const info = sfTierInfo(entry.sf);
+      sfs.set(key, info ? `SF${key}${info.bad && (Number(key) < 5 || Number(key) > 12) ? " (invalid)" : ""}` : "SF not known");
+    }
+  }
+  const roleOptions = [...roles.entries()]
+    .map(([value, label]) => ({ value, label }))
+    .sort((left, right) => left.label.localeCompare(right.label));
+  if (forwarding) roleOptions.unshift({ value: "mt:forwarding", label: "Meshtastic · all routers & repeaters" });
+  syncSelect($("map-role"), "All roles and types", roleOptions, state.mapRole);
+  syncSelect(
+    $("map-channel"),
+    "All channels",
+    [...channels.entries()]
+      .map(([value, label]) => ({ value, label: `Meshtastic · ${label}` }))
+      .sort((left, right) => left.label.localeCompare(right.label, undefined, { numeric: true })),
+    state.mapChannel,
+  );
+  syncSelect(
+    $("map-sf"),
+    "Any SF",
+    [...sfs.entries()]
+      .map(([value, label]) => ({ value, label }))
+      .sort((left, right) => (left.value === "none") - (right.value === "none") || Number(left.value) - Number(right.value)),
+    state.mapSf,
+  );
+}
+
+/** Legend of the colors in use, with how many placed markers have each. */
+function renderMapLegend(placed) {
+  const legend = $("map-legend");
+  legend.replaceChildren();
+  const add = (title, groups, network) => {
+    const counts = new Map();
+    for (const entry of placed) {
+      if (entry.network !== network) continue;
+      const group = mapEntryGroup(entry);
+      counts.set(group.key, (counts.get(group.key) || 0) + 1);
+    }
+    const block = element("span", "map-legend-group");
+    block.appendChild(element("b", "", `${title}:`));
+    for (const group of groups) {
+      const item = element("span", counts.get(group.key) ? "" : "muted");
+      const dot = element("span", "map-dot");
+      dot.style.background = group.color;
+      item.appendChild(dot);
+      item.appendChild(textNode(` ${group.label} ${counts.get(group.key) || 0}`));
+      block.appendChild(item);
+    }
+    legend.appendChild(block);
   };
+  if (state.mapMeshtastic) add("Meshtastic", MT_ROLE_GROUPS, "meshtastic");
+  if (state.mapMeshCore) add("MeshCore", MC_TYPE_GROUPS, "meshcore");
+}
+
+/**
+ * Everything with a position that passes the filters, plus what could not be
+ * placed and why. The filter options come from every node, filtered or not.
+ */
+function mapEntries(nodes, meshCoreNodes) {
+  const all = [];
   if (state.mapMeshtastic) {
     for (const node of nodes) {
-      consider(
-        { key: `mt:${node.num}`, network: "meshtastic", name: nodeLabel(node), id: shortId(node.num), num: node.num, lastHeard: node.last_heard, snr: node.snr, hops: node.hops_away, viaMqtt: node.via_mqtt },
-        nodePosition(node),
-      );
+      all.push({
+        entry: {
+          key: `mt:${node.num}`, network: "meshtastic", name: nodeLabel(node), id: shortId(node.num), num: node.num,
+          lastHeard: node.last_heard, snr: node.snr, hops: node.hops_away, viaMqtt: node.via_mqtt, role: node.role,
+          channelKey: node.channel == null ? "" : channelKey(node.channel, node.channel_name),
+          channelLabel: node.channel == null ? "" : channelLabel(node.channel, node.channel_name),
+          sf: node.sf_tier, sfHeardAt: node.sf_heard_at,
+        },
+        position: nodePosition(node),
+      });
     }
   }
   if (state.mapMeshCore) {
     for (const node of meshCoreNodes) {
       // Rows without a public key are bare one-byte hashes, not known nodes.
       if (!node.public_key) continue;
-      consider(
-        { key: `mc:${node.node_hash}`, network: "meshcore", name: node.name || `${node.node_hash.slice(0, 8)}…`, id: `${node.public_key.slice(0, 8)}…`, type: node.node_type, lastHeard: node.last_heard },
-        degreesPosition(node.latitude, node.longitude),
-      );
+      all.push({
+        entry: {
+          key: `mc:${node.node_hash}`, network: "meshcore", name: node.name || `${node.node_hash.slice(0, 8)}…`,
+          id: `${node.public_key.slice(0, 8)}…`, type: node.node_type, lastHeard: node.last_heard, sf: node.sf_tier,
+        },
+        position: degreesPosition(node.latitude, node.longitude),
+      });
     }
+  }
+  populateMapFilters(all.map((item) => item.entry));
+
+  const placed = [];
+  const invalid = [];
+  let without = 0;
+  const cutoff = state.mapMaxAge ? Date.now() / 1000 - Number(state.mapMaxAge) : 0;
+  for (const { entry, position } of all) {
+    if (cutoff && Number(entry.lastHeard) < cutoff) continue;
+    if (!mapEntryMatches(entry)) continue;
+    if (position.state === "ok") placed.push({ ...entry, lat: Number(position.latitude), lon: Number(position.longitude), text: position.text });
+    else if (position.state === "invalid") invalid.push(`${entry.name} (${position.text})`);
+    else without += 1;
   }
   return { placed, invalid, without };
 }
@@ -2857,8 +3033,10 @@ function mapPopup(entry) {
     row.appendChild(value instanceof Node ? value : textNode(value));
     box.appendChild(row);
   };
-  line("network", entry.network === "meshtastic" ? "Meshtastic" : `MeshCore · ${meshCoreNodeTypeLabel(entry.type)}`);
+  line("network", entry.network === "meshtastic" ? `Meshtastic · ${nodeRoleLabel(entry.role)}` : `MeshCore · ${meshCoreNodeTypeLabel(entry.type)}`);
   line("id", element("span", "mono", entry.id));
+  if (entry.channelLabel) line("channel", entry.channelLabel);
+  if (entry.sf != null) line("SF", nodeSfElement("span", entry.sf, entry.sfHeardAt));
   line("position", entry.text);
   line("last heard", timeElement("span", "", entry.lastHeard));
   if (entry.network === "meshtastic") {
@@ -2909,7 +3087,7 @@ function renderMap(entries) {
   mapView.markers.clearLayers();
   mapView.entries = new Map(entries.map((entry) => [entry.key, entry]));
   for (const entry of entries) {
-    const forwards = entry.network === "meshcore" && (entry.type === 2 || entry.type === 3);
+    const forwards = mapEntryForwards(entry);
     const marker = L.circleMarker([entry.lat, entry.lon], {
       radius: forwards ? 7 : 6,
       color: "#11111b",
@@ -2936,11 +3114,12 @@ async function loadMap(run) {
   const { placed, invalid, without } = mapEntries(nodes, meshCoreNodes);
   // Markers are only rebuilt when a node appears, disappears, moves or is
   // renamed, so an open popup survives ordinary polls.
-  const shape = placed.map((entry) => [entry.key, entry.lat, entry.lon, entry.name, entry.type ?? null]);
+  const shape = placed.map((entry) => [entry.key, entry.lat, entry.lon, entry.name, entry.type ?? null, entry.role ?? null]);
   const rebuilt = renderIfChanged("map", shape, "", () => renderMap(placed));
   if (!rebuilt) mapView.entries = new Map(placed.map((entry) => [entry.key, entry]));
   mapView.map.invalidateSize();
 
+  renderMapLegend(placed);
   $("map-count").textContent = `${placed.length} on the map · ${without} without a position`;
   const bad = $("map-invalid");
   bad.hidden = !invalid.length;
@@ -3395,8 +3574,147 @@ function renderRecentReceptions(receptions) {
   }
 }
 
+function showReceptionsView() {
+  const matrix = state.receptionsView === "matrix";
+  $("receptions-list").hidden = matrix;
+  $("receptions-matrix").hidden = !matrix;
+  for (const id of ["matrix-limit", "matrix-mqtt-toggle", "matrix-diag-toggle"]) $(id).hidden = !matrix;
+  for (const button of document.querySelectorAll("#receptions-view button")) {
+    const active = button.dataset.view === state.receptionsView;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", active ? "true" : "false");
+  }
+}
+
+/** LoRa SNR bands for tinting matrix cells. */
+function snrQuality(snr) {
+  if (snr == null) return "";
+  const value = Number(snr);
+  if (value >= 0) return "q-good";
+  if (value >= -7) return "q-ok";
+  return "q-weak";
+}
+
+function matrixCellTitle(cell, packet) {
+  const lines = [`${gatewayLabel(cell.receiver)} (${cell.receiver}) via ${cell.source}`];
+  const after = Number(cell.received_at) - Number(packet.received_at);
+  lines.push(`first copy ${fmtTime(cell.received_at)}${after > 0 ? ` (+${fmtDuration(after)} after the first receiver)` : ""}`);
+  lines.push(`SNR ${fmtSnr(cell.rx_snr)} · RSSI ${fmtRssi(cell.rx_rssi)}`);
+  const hops = hopsInfo(cell.hop_start, cell.hop_limit);
+  if (hops) lines.push(`hops used/start ${hops.text}${hops.bad ? ` (${hops.title})` : ""}`);
+  if (cell.relay_node) lines.push(`last relay ${relayId(cell.relay_node)}`);
+  if (cell.rx_frequency_error != null) lines.push(`Δf ${Math.round(Number(cell.rx_frequency_error))} Hz`);
+  if (cell.rx_coding_rate != null) lines.push(`CR 4/${Number(cell.rx_coding_rate) + 4}`);
+  const sf = sfTierInfo(cell.rx_sf_tier);
+  if (sf) lines.push(`${sf.text}${sf.bad ? ` (${sf.title})` : ""}`);
+  const rxProblem = rxTimeProblem(cell.rx_time, cell.received_at);
+  if (rxProblem) lines.push(`rx time ${fmtTime(cell.rx_time)}: ${rxProblem}`);
+  if (cell.copies > 1) lines.push(`${cell.copies} copies from this receiver`);
+  return lines.join("\n");
+}
+
+/**
+ * A receiver's own packet (sender == receiver) was sent, not heard: the radio
+ * reports it with hop_start 0, so it is labelled instead of flagged as an
+ * inconsistent hop count. The raw fields stay in the tooltip.
+ */
+function matrixOwnCell(cell, packet) {
+  const td = element("td", "matrix-cell matrix-own", "own packet");
+  td.title = `${gatewayLabel(cell.receiver)} sent this packet itself (not a reception)\n` +
+    `reported ${fmtTime(cell.received_at)} · hop_start ${cell.hop_start ?? "—"}, hop_limit ${cell.hop_limit ?? "—"}` +
+    `${cell.copies > 1 ? `\n${cell.copies} copies` : ""}`;
+  return td;
+}
+
+function matrixCell(cell, packet) {
+  if (nodeNumFromId(cell.receiver) === Number(packet.from_num)) return matrixOwnCell(cell, packet);
+  const td = element("td", `matrix-cell ${snrQuality(cell.rx_snr)}`.trim());
+  td.title = matrixCellTitle(cell, packet);
+  td.appendChild(element("div", "", `${cell.rx_rssi == null ? "—" : cell.rx_rssi} · ${cell.rx_snr == null ? "—" : fmtOneDecimal(cell.rx_snr)}`));
+  const second = element("div", "muted");
+  const hops = hopsInfo(cell.hop_start, cell.hop_limit);
+  second.appendChild(hops ? hopsElement("span", "", hops, "hops ") : element("span", "", "hops ?"));
+  if (cell.copies > 1) second.appendChild(element("span", "", ` ×${cell.copies}`));
+  td.appendChild(second);
+  if (state.matrixDiag) {
+    const diagnostics = rxDiagnosticsElement(cell);
+    if (diagnostics) {
+      const third = element("div", "matrix-diag");
+      third.appendChild(diagnostics);
+      td.appendChild(third);
+    }
+  }
+  if (rxTimeProblem(cell.rx_time, cell.received_at) || (hops && hops.bad) || (sfTierInfo(cell.rx_sf_tier) || {}).bad) {
+    td.classList.add("matrix-bad");
+  }
+  return td;
+}
+
+function renderReceptionMatrix(matrix) {
+  const table = $("matrix-table");
+  table.replaceChildren();
+  const packets = matrix.packets || [];
+  const receivers = (matrix.receivers || []).filter((receiver) => state.matrixMqtt || receiver.source === "physical");
+  $("receptions-count").textContent = `${packets.length} packets · ${receivers.length} receivers`;
+  if (!packets.length) {
+    $("receptions-matrix").querySelector(".matrix-wrap").hidden = true;
+    return;
+  }
+  $("receptions-matrix").querySelector(".matrix-wrap").hidden = false;
+
+  const head = element("thead");
+  const headRow = element("tr");
+  for (const label of ["Heard", "From", "Port", "Channel"]) headRow.appendChild(element("th", "matrix-fixed", label));
+  for (const receiver of receivers) {
+    const th = element("th", `matrix-col ${receiver.source === "physical" ? "lora" : "mqtt"}`);
+    th.title = `${receiver.receiver} via ${receiver.source}: heard ${receiver.packets} of these ${packets.length} packets`;
+    th.appendChild(element("div", "", gatewayLabel(receiver.receiver)));
+    th.appendChild(element("div", "muted", `${receiver.source === "physical" ? "LoRa" : "MQTT"} · ${receiver.packets}/${packets.length}`));
+    headRow.appendChild(th);
+  }
+  head.appendChild(headRow);
+  table.appendChild(head);
+
+  const body = element("tbody");
+  for (const packet of packets) {
+    const row = element("tr");
+    row.appendChild(clockElement("td", "matrix-fixed", packet.received_at));
+    const from = element("td", "matrix-fixed");
+    const link = element("a", "", traceNodeLabel(packet.from_num));
+    link.href = "#";
+    link.title = `${shortId(packet.from_num)} · packet ${packet.packet_id}`;
+    link.addEventListener("click", (event) => {
+      event.preventDefault();
+      openNodeDialog(packet.from_num);
+    });
+    from.appendChild(link);
+    row.appendChild(from);
+    const port = packet.portnum_name ? packet.portnum_name.replace(/_APP$/, "") : "Encrypted";
+    row.appendChild(element("td", `matrix-fixed${packet.portnum_name ? "" : " muted"}`, port));
+    row.appendChild(element("td", "matrix-fixed", channelLabel(packet.channel, packet.channel_name)));
+    const cells = new Map(packet.cells.map((cell) => [`${cell.source}|${cell.receiver}`, cell]));
+    for (const receiver of receivers) {
+      const cell = cells.get(`${receiver.source}|${receiver.receiver}`);
+      row.appendChild(cell ? matrixCell(cell, packet) : element("td", "matrix-empty", "·"));
+    }
+    body.appendChild(row);
+  }
+  table.appendChild(body);
+}
+
 async function loadReceptions(run) {
   await loadNodeNames(run);
+  showReceptionsView();
+  if (state.receptionsView === "matrix") {
+    const matrix = await fetchJson(run, `/api/reception-matrix?limit=${encodeURIComponent(state.matrixLimit)}`);
+    renderIfChanged(
+      "reception-matrix",
+      matrix,
+      `${state.nodeNamesVersion}|${state.matrixMqtt}|${state.matrixDiag}`,
+      () => renderReceptionMatrix(matrix),
+    );
+    return;
+  }
   const receptions = await fetchJson(run, "/api/receptions?limit=200");
   renderIfChanged("receptions", receptions, String(state.nodeNamesVersion), () =>
     renderRecentReceptions(receptions),
@@ -3593,10 +3911,35 @@ function bind() {
       refreshActive(true);
     });
   }
-  $("map-max-age").addEventListener("change", (event) => {
-    state.mapMaxAge = event.target.value;
-    refreshActive(true);
-  });
+  for (const [id, key] of [
+    ["map-max-age", "mapMaxAge"],
+    ["map-role", "mapRole"],
+    ["map-channel", "mapChannel"],
+    ["map-sf", "mapSf"],
+    ["map-via", "mapVia"],
+    ["matrix-limit", "matrixLimit"],
+  ]) {
+    $(id).addEventListener("change", (event) => {
+      state[key] = event.target.value;
+      refreshActive(true);
+    });
+  }
+  for (const [id, key] of [
+    ["matrix-mqtt", "matrixMqtt"],
+    ["matrix-diag", "matrixDiag"],
+  ]) {
+    $(id).addEventListener("change", (event) => {
+      state[key] = event.target.checked;
+      refreshActive(true);
+    });
+  }
+  for (const button of document.querySelectorAll("#receptions-view button")) {
+    button.addEventListener("click", () => {
+      state.receptionsView = button.dataset.view;
+      showReceptionsView();
+      refreshActive(true);
+    });
+  }
   $("map-fit").addEventListener("click", fitMap);
   for (const button of document.querySelectorAll("#stats-family button")) {
     button.addEventListener("click", () => {
@@ -3612,7 +3955,7 @@ function bind() {
         state.jrawSortDir = state.jrawSortDir === "asc" ? "desc" : "asc";
       } else {
         state.jrawSort = key;
-        state.jrawSortDir = ["last_heard", "first_heard", "frames"].includes(key) ? "desc" : "asc";
+        state.jrawSortDir = ["last_heard", "first_heard", "frames", "sf"].includes(key) ? "desc" : "asc";
       }
       renderJrawNodes();
     };
@@ -3658,7 +4001,7 @@ function bind() {
         state.nodeSortDir = state.nodeSortDir === "asc" ? "desc" : "asc";
       } else {
         state.nodeSort = key;
-        state.nodeSortDir = ["last_heard", "snr", "hops", "battery"].includes(key) ? "desc" : "asc";
+        state.nodeSortDir = ["last_heard", "snr", "hops", "sf", "battery"].includes(key) ? "desc" : "asc";
       }
       renderNodes();
     };

@@ -218,6 +218,23 @@ the tooltip and are not plotted. With 20 or more nodes the first view
 fits the middle 90% of them, so that a few far-away positions do not zoom it
 out to a continent.
 
+Meshtastic markers are colored by role group (client, client mute, router,
+router late, repeater, tracker/sensor/TAK, unknown) and MeshCore markers by
+advertised type (repeater, room, companion/other), in two palettes that share
+no color; a legend under the toolbar counts the markers of each color.
+Forwarding nodes (Meshtastic routers and repeaters, MeshCore repeaters and
+rooms) are drawn slightly larger. The toolbar filters by:
+
+- **role or type** — any single Meshtastic role or MeshCore type, or
+  "all routers & repeaters" (Router, Router client, Repeater, Router late);
+- **channel** — the last channel a Meshtastic node was heard on (MeshCore
+  nodes have none, so they are hidden while a channel is picked);
+- **SF** — the node's own spreading factor (see Nodes), or "SF not known";
+- **heard via** — Meshtastic nodes last heard on LoRa or only via MQTT;
+- **last heard** — within the last hour, 24 hours or 7 days.
+
+The filter lists offer only values present in the data.
+
 The map library (Leaflet 1.9.4, BSD-2-Clause) is embedded in the binary and
 loaded only when the tab is opened. **Map tiles are fetched by the browser
 straight from the tile server**, which therefore learns the viewer's IP address
@@ -289,7 +306,9 @@ no local node, so the row is hidden.
   bare one-byte hash are senders seen only in frames that carry no key.
   Meshtastic nodes show name,
   id, hardware, last-heard channel,
-  `used_hops/hop_start`, battery, role, position and hearing gateways. Filter
+  `used_hops/hop_start`, SF (the node's own: taken only from a packet heard
+  directly, 0 hops; MeshCore lists take it from an advert heard with an empty
+  path), battery, role, position and hearing gateways. Filter
   by role/source/hardware/channel, sort by any column (default last heard; hops
   sorts by used hops), and click a row for a detail dialog with all node facts
   and its packet table. The dialog has an **Open in new tab** link to the
@@ -328,9 +347,23 @@ no local node, so the row is hidden.
   (Meshtastic) shows the encoded `MeshPacket` and portnum. Each row has expandable hex, shows
   `Δf`/`CR` when present, and marks frames decoded with an extra key. MeshCore
   frames also show their region and last hop; this feed lists every copy.
-- **Receptions** — recent per-gateway packet observations with receiver,
-  packet/from ids, relay node, source, SNR, RSSI, `Δf`, `CR`, hops, receive
-  time and a `decrypted` marker.
+- **Receptions** — two views:
+  - **Live**: recent per-gateway packet observations with receiver,
+    packet/from ids, relay node, source, SNR, RSSI, `Δf`, `CR`, SF, hops,
+    receive time and a `decrypted` marker.
+  - **Matrix**: the last 50–500 Meshtastic packets as rows and one column per
+    receiver (own radios first, then MQTT gateways, each with how many of the
+    shown packets it heard). Every receiver heard from since the oldest packet
+    shown gets a column, even if it heard none of them. A cell holds the
+    *first* copy that receiver heard: RSSI · SNR, `hops used/start`, `×n` when
+    it heard more copies, and optionally `Δf · CR · SF`; it is tinted by SNR
+    (≥ 0 dB, −7 to 0 dB, below −7 dB) and outlined red when a value is suspect
+    (inconsistent hop fields, bad SF, radio clock far off). The tooltip has
+    the details, the last relay and how long after the first receiver it
+    arrived. A receiver's own packets (its telemetry, for example) are
+    labelled "own packet": the radio reports them with `hop_start` 0, which
+    is a sent packet, not a reception, and they do not count as heard.
+    "MQTT columns" hides the gateways.
 - **Traces** — a network switch. Meshtastic: recent traceroutes as dropdowns.
   Each opens horizontal direct
   and back-route graphs with hop node IDs and per-hop SNR when present; a
@@ -438,6 +471,7 @@ unknown SNR (`-128`) are marked as unknown.
 | `GET /api/raw?kind=1\|2\|3&limit=200` | Reassembled JRAW or Meshtastic raw frames |
 | `GET /api/channels` | Channels seen in packet history |
 | `GET /api/receptions?limit=200` | Recent per-gateway receptions |
+| `GET /api/reception-matrix?limit=100` | The newest Meshtastic packets (1–500) with the first copy each receiver heard (`receivers`, `packets[].cells`) |
 | `GET /api/receptions?from_num=N&limit=500` | Receptions for one node, grouped by source in the UI |
 | `GET /api/relay-stats?receiver=!hex&limit=100` | Relay-node packet counts and RSSI/SNR/Δf stats |
 | `GET /api/relay-series?receiver=!hex&limit=2000` | Reception samples for relay line timelines |
@@ -478,9 +512,10 @@ Tables:
 | `packet_receptions` | One row per reception, including repeats from the same gateway: local channel index, resolved `channel_name`, `decrypted` flag, receiver id, relay node, source, RSSI, SNR, hop data, Nexus `Δf`/`CR`/`rx_sf_tier` when available, rx_time and received_at |
 | `messages` | Text messages, deduplicated on `(from_num, packet_id)` when the id is non-zero; local channel index, resolved `channel_name`, ingestion source and Nexus diagnostics |
 | `nodes` | Latest known node identity, RF metrics, battery, position, public key and latest ingestion source |
+| `node_sf` | Since schema v19: per Meshtastic node, the `rx_sf_tier` and time of the last packet heard *directly* (`hop_start = hop_limit`). A relayed copy carries the relay's SF, not the sender's, so it never counts. Filled from the stored receptions when the database is upgraded |
 | `channels` | Global channel index/name fallback |
 | `node_channels` | Per-receiver channel index/name map (since schema v9) |
-| `jraw_nodes` | MeshCore/Reticulum advert nodes, public keys and frame counts (schema v12). Since schema v16 advertised MeshCore nodes are keyed by full public key and keep their advertised `latitude`/`longitude` |
+| `jraw_nodes` | MeshCore/Reticulum advert nodes, public keys and frame counts (schema v12). Since schema v16 advertised MeshCore nodes are keyed by full public key and keep their advertised `latitude`/`longitude`. Since schema v19 `sf_tier` is the SF of the last advert heard straight from the node (empty path) |
 | `raw_frames` | Reassembled JRAW frames plus Meshtastic packet protobufs, kind/source, gateway, sequence, frame blob, MeshCore header fields, Nexus diagnostics and RF metrics. Since schema v17 MeshCore frames also store `packet_hash` (shared by every copy of a packet) and `path_hash_size`. Since schema v18 every row has `sf_tier` (the Nexus `rx_sf_tier` of the JRAW chunk that carried it), as do `packets`, `packet_receptions` and `messages` (`rx_sf_tier`) |
 | `traceroutes` | Traceroute responses with direct `route`/`snr_towards` and back `route_back`/`snr_back` JSON arrays |
 

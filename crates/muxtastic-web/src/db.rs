@@ -569,6 +569,11 @@ impl Database {
         recent_receptions(&connection, limit)
     }
 
+    pub fn query_reception_matrix(&self, limit: usize) -> Result<ReceptionMatrix> {
+        let connection = self.reader();
+        reception_matrix(&connection, limit)
+    }
+
     pub fn query_node_receptions(&self, from_num: i64, limit: usize) -> Result<Vec<Reception>> {
         let connection = self.reader();
         node_receptions(&connection, from_num, limit)
@@ -868,6 +873,15 @@ CREATE TABLE IF NOT EXISTS jraw_nodes (
     PRIMARY KEY (kind, node_hash)
 );
 CREATE INDEX IF NOT EXISTS idx_jraw_nodes_last_heard ON jraw_nodes(last_heard);
+
+-- Spreading factor and TIER detector of the last packet heard directly
+-- (zero hops) from each Meshtastic node. A relayed copy carries the relay's
+-- SF, not the sender's, so only direct receptions count.
+CREATE TABLE IF NOT EXISTS node_sf (
+    num INTEGER PRIMARY KEY,
+    sf_tier INTEGER NOT NULL,
+    heard_at INTEGER NOT NULL
+);
 "#,
         )
         .context("failed to initialise the SQLite schema")?;
@@ -1249,6 +1263,47 @@ PRAGMA user_version = 12;
         ensure_column(connection, "raw_frames", "sf_tier", "INTEGER")?;
         connection.execute_batch("PRAGMA user_version = 18;")?;
     }
+
+    // Version 19 keeps each node's SF from its direct receptions (`node_sf`,
+    // `jraw_nodes.sf_tier`), filled from what is already stored.
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 19 {
+        migrate_v19(connection)?;
+    }
+    Ok(())
+}
+
+fn migrate_v19(connection: &Connection) -> Result<()> {
+    ensure_column(connection, "jraw_nodes", "sf_tier", "INTEGER")?;
+    let transaction = connection.unchecked_transaction()?;
+    // SQLite returns the other columns from the row holding MAX(id).
+    transaction.execute_batch(
+        "INSERT OR REPLACE INTO node_sf (num, sf_tier, heard_at)
+         SELECT from_num, rx_sf_tier, received_at FROM (
+             SELECT from_num, rx_sf_tier, received_at, MAX(id)
+             FROM packet_receptions
+             WHERE rx_sf_tier IS NOT NULL AND hop_start = hop_limit
+             GROUP BY from_num);",
+    )?;
+    {
+        let mut adverts = transaction.prepare(
+            "SELECT public_key, sf_tier FROM raw_frames
+             WHERE kind = 1 AND payload_type = 4 AND path_hex = ''
+               AND sf_tier IS NOT NULL AND public_key IS NOT NULL
+             ORDER BY id",
+        )?;
+        let mut update = transaction.prepare(
+            "UPDATE jraw_nodes SET sf_tier = ?2 WHERE kind = 1 AND node_hash = ?1",
+        )?;
+        let mut rows = adverts.query([])?;
+        while let Some(row) = rows.next()? {
+            let key: Vec<u8> = row.get(0)?;
+            let sf_tier: i64 = row.get(1)?;
+            update.execute(params![hex(&key), sf_tier])?;
+        }
+    }
+    transaction.execute_batch("PRAGMA user_version = 19;")?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -1968,6 +2023,17 @@ fn insert_reception(
             last_heard = MAX(last_heard, excluded.last_heard)",
         params![packet.from as i64, receiver, source.as_str(), now],
     )?;
+    // Heard directly: the SF is the sender's own, not a relay's.
+    if let Some(sf_tier) = sf_tier.filter(|_| packet.hop_start == packet.hop_limit) {
+        execute_cached(
+            connection,
+            "INSERT INTO node_sf (num, sf_tier, heard_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(num) DO UPDATE SET sf_tier = excluded.sf_tier,
+                heard_at = excluded.heard_at
+             WHERE excluded.heard_at >= node_sf.heard_at",
+            params![packet.from as i64, sf_tier, now],
+        )?;
+    }
 
     // If the row was created by a local client echo first, replace the
     // placeholder RF/source values with the real reception.
@@ -2470,6 +2536,17 @@ fn apply_raw(connection: &Connection, raw: &RawTunnelFrame, now: i64) -> Result<
                 advert_degrees(info),
                 raw.gateway,
                 now,
+            )?;
+        }
+        // An advert with an empty path was heard straight from its node, so
+        // its SF is the node's own.
+        if let (true, Some(key), Some(sf_tier)) =
+            (advert && info.path_hex.is_empty(), &info.public_key, raw.sf_tier)
+        {
+            execute_cached(
+                connection,
+                "UPDATE jraw_nodes SET sf_tier = ?2 WHERE kind = 1 AND node_hash = ?1",
+                params![hex(key), i64::from(sf_tier)],
             )?;
         }
     } else if let Some(info) = &reticulum {
@@ -3448,6 +3525,102 @@ fn recent_receptions(connection: &Connection, limit: usize) -> Result<Vec<Recept
     Ok(out)
 }
 
+/// The newest packets, each with the first copy every receiver heard of it.
+/// Columns are every receiver heard from since the oldest packet shown, so a
+/// receiver that missed all of them still gets an (empty) column.
+fn reception_matrix(connection: &Connection, limit: usize) -> Result<ReceptionMatrix> {
+    let limit = limit.clamp(1, 500) as i64;
+    let mut packets = {
+        let mut statement = connection.prepare(
+            "SELECT packet_id, from_num, to_num, portnum, channel, channel_name, decrypted,
+                    received_at
+             FROM packets WHERE packet_id > 0
+             ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit], |row| {
+            Ok(MatrixPacket {
+                packet_id: row.get(0)?,
+                from_num: row.get(1)?,
+                to_num: row.get(2)?,
+                portnum: row.get(3)?,
+                portnum_name: row.get::<_, Option<i64>>(3)?.map(portnum_label),
+                channel: row.get(4)?,
+                channel_name: row.get(5)?,
+                decrypted: row.get::<_, i64>(6)? != 0,
+                received_at: row.get(7)?,
+                cells: Vec::new(),
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut copies = connection.prepare_cached(
+        "SELECT receiver, source, received_at, rx_time, rx_snr, rx_rssi,
+                rx_frequency_error, rx_coding_rate, rx_sf_tier,
+                hop_start, hop_limit, relay_node, via_mqtt
+         FROM packet_receptions
+         WHERE from_num = ?1 AND packet_id = ?2
+         ORDER BY id",
+    )?;
+    let mut heard: HashMap<(String, String), i64> = HashMap::new();
+    for packet in &mut packets {
+        // A receiver's own packets were sent, not heard: they get a cell but
+        // do not count towards what the receiver heard.
+        let own = format!("!{:08x}", packet.from_num as u32);
+        let mut rows = copies.query(params![packet.from_num, packet.packet_id])?;
+        while let Some(row) = rows.next()? {
+            let receiver: String = row.get(0)?;
+            let source: String = row.get(1)?;
+            if let Some(cell) = packet
+                .cells
+                .iter_mut()
+                .find(|cell| cell.receiver == receiver && cell.source == source)
+            {
+                cell.copies += 1;
+                continue;
+            }
+            *heard.entry((receiver.clone(), source.clone())).or_default() += i64::from(receiver != own);
+            packet.cells.push(MatrixCell {
+                receiver,
+                source,
+                copies: 1,
+                received_at: row.get(2)?,
+                rx_time: row.get(3)?,
+                rx_snr: row.get(4)?,
+                rx_rssi: row.get(5)?,
+                diagnostics: RxDiagnostics::from_row(row, 6)?,
+                hop_start: row.get(9)?,
+                hop_limit: row.get(10)?,
+                relay_node: row.get(11)?,
+                via_mqtt: row.get::<_, i64>(12)? != 0,
+            });
+        }
+    }
+
+    if let Some(oldest) = packets.iter().map(|packet| packet.received_at).min() {
+        let mut statement = connection.prepare(
+            "SELECT DISTINCT receiver, source FROM reception_summary WHERE last_heard >= ?1",
+        )?;
+        let rows = statement.query_map(params![oldest], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        for row in rows {
+            heard.entry(row?).or_default();
+        }
+    }
+    let mut receivers: Vec<MatrixReceiver> = heard
+        .into_iter()
+        .map(|((receiver, source), packets)| MatrixReceiver { receiver, source, packets })
+        .collect();
+    // Own radios first, then the receivers that heard the most.
+    receivers.sort_by(|left, right| {
+        (left.source != "physical")
+            .cmp(&(right.source != "physical"))
+            .then(right.packets.cmp(&left.packets))
+            .then(left.receiver.cmp(&right.receiver))
+            .then(left.source.cmp(&right.source))
+    });
+    Ok(ReceptionMatrix { receivers, packets })
+}
+
 fn node_receptions(connection: &Connection, from_num: i64, limit: usize) -> Result<Vec<Reception>> {
     let limit = limit.clamp(1, 2000) as i64;
     let mut statement = connection.prepare(&format!(
@@ -3830,13 +4003,15 @@ const NODE_COLUMNS: &str = "n.num, n.node_id, n.long_name, n.short_name, n.hw_mo
     lp.hop_start AS last_hop_start,
     lp.hop_limit AS last_hop_limit,
     COALESCE((SELECT GROUP_CONCAT(DISTINCT s.receiver) FROM reception_summary s
-              WHERE s.from_num = n.num), '') AS gateways";
+              WHERE s.from_num = n.num), '') AS gateways,
+    ns.sf_tier, ns.heard_at";
 
 /// Nodes joined with their most recent packet (one index probe per node).
 const NODE_FROM: &str = "nodes n
     LEFT JOIN packets lp ON lp.id = (
         SELECT p.id FROM packets p WHERE p.from_num = n.num
-        ORDER BY p.received_at DESC, p.id DESC LIMIT 1)";
+        ORDER BY p.received_at DESC, p.id DESC LIMIT 1)
+    LEFT JOIN node_sf ns ON ns.num = n.num";
 
 fn node_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
     let hw_model: Option<i64> = row.get(4)?;
@@ -3867,6 +4042,8 @@ fn node_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
         hop_start: row.get(22)?,
         hop_limit: row.get(23)?,
         gateways: row.get(24)?,
+        sf_tier: row.get(25)?,
+        sf_heard_at: row.get(26)?,
     })
 }
 
@@ -4036,7 +4213,7 @@ fn jraw_nodes(connection: &Connection, kind: Option<i64>, limit: usize) -> Resul
                 j.first_heard, j.last_heard, j.frames, j.last_gateway,
                 COALESCE(NULLIF(n.long_name, ''), NULLIF(n.short_name, ''),
                          printf('!%08x', j.last_gateway)),
-                j.latitude, j.longitude
+                j.latitude, j.longitude, j.sf_tier
          FROM jraw_nodes j
          LEFT JOIN nodes n ON n.num = j.last_gateway
          WHERE (?1 IS NULL OR j.kind = ?1)
@@ -4060,6 +4237,7 @@ fn jraw_nodes(connection: &Connection, kind: Option<i64>, limit: usize) -> Resul
             gateway_name: row.get(9)?,
             latitude: row.get(10)?,
             longitude: row.get(11)?,
+            sf_tier: row.get(12)?,
         })
     })?;
     let mut out = Vec::new();
@@ -5259,6 +5437,57 @@ pub struct Reception {
     pub decrypted: bool,
 }
 
+/// Which receiver heard which of the newest packets (`/api/reception-matrix`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ReceptionMatrix {
+    pub receivers: Vec<MatrixReceiver>,
+    /// Newest first.
+    pub packets: Vec<MatrixPacket>,
+}
+
+/// One matrix column: a receiver as seen through one source.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MatrixReceiver {
+    pub receiver: String,
+    pub source: String,
+    /// How many of the packets shown it heard (its own packets excluded).
+    pub packets: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MatrixPacket {
+    pub packet_id: i64,
+    pub from_num: i64,
+    pub to_num: i64,
+    pub portnum: Option<i64>,
+    pub portnum_name: Option<String>,
+    pub channel: i64,
+    pub channel_name: String,
+    pub decrypted: bool,
+    /// When the first copy arrived from any receiver.
+    pub received_at: i64,
+    /// One per receiver that heard it, in the order they first heard it.
+    pub cells: Vec<MatrixCell>,
+}
+
+/// The first copy of a packet one receiver heard, plus its copy count.
+#[derive(Debug, Clone, Serialize)]
+pub struct MatrixCell {
+    pub receiver: String,
+    pub source: String,
+    pub copies: i64,
+    pub received_at: i64,
+    pub rx_time: i64,
+    pub rx_snr: Option<f64>,
+    pub rx_rssi: Option<i64>,
+    #[serde(flatten)]
+    pub diagnostics: RxDiagnostics,
+    pub hop_start: Option<i64>,
+    pub hop_limit: Option<i64>,
+    pub relay_node: i64,
+    pub via_mqtt: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MqttGateway {
     pub receiver: String,
@@ -5335,6 +5564,8 @@ pub struct JrawNode {
     /// Advertised position in degrees (MeshCore adverts only).
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
+    /// SF/TIER of the last advert heard directly (empty path) from the node.
+    pub sf_tier: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5438,6 +5669,10 @@ pub struct Node {
     pub hop_start: Option<i64>,
     pub hop_limit: Option<i64>,
     pub gateways: String,
+    /// SF/TIER (`rx_sf_tier` layout) of the last packet heard directly from
+    /// this node, and when; relayed copies carry the relay's SF instead.
+    pub sf_tier: Option<i64>,
+    pub sf_heard_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5874,6 +6109,187 @@ mod tests {
             packet.transport_mechanism = transport as i32;
         }
         frame
+    }
+
+    fn with_hops(mut frame: pb::FromRadio, hop_start: u32, hop_limit: u32) -> pb::FromRadio {
+        if let Some(from_radio::PayloadVariant::Packet(packet)) = &mut frame.payload_variant {
+            packet.hop_start = hop_start;
+            packet.hop_limit = hop_limit;
+        }
+        frame
+    }
+
+    fn sf(sf_tier: u8) -> Option<NexusDiagnostics> {
+        Some(NexusDiagnostics {
+            frequency_error: None,
+            coding_rate: None,
+            sf_tier: Some(sf_tier),
+        })
+    }
+
+    #[test]
+    fn node_sf_comes_only_from_direct_receptions() {
+        let db = database();
+        // A relayed copy (1 of 3 hops used) carries the relay's SF: ignored.
+        db.apply(write_reception(
+            text_packet(1, 42, 0, "relayed"),
+            sf(0x0C),
+            DbSource::Physical,
+            "!00000001",
+        ))
+        .unwrap();
+        let node = |db: &Database| {
+            db.query_nodes()
+                .unwrap()
+                .into_iter()
+                .find(|node| node.num == 42)
+        };
+        db.apply(write(
+            pb::FromRadio {
+                id: 0,
+                payload_variant: Some(from_radio::PayloadVariant::NodeInfo(pb::NodeInfo {
+                    num: 42,
+                    last_heard: 99,
+                    ..Default::default()
+                })),
+            },
+            DbSource::Physical,
+        ))
+        .unwrap();
+        assert_eq!(node(&db).unwrap().sf_tier, None);
+
+        // Heard directly: the SF is the node's own.
+        db.apply(write_reception(
+            with_hops(text_packet(2, 42, 0, "direct"), 3, 3),
+            sf(0x29),
+            DbSource::Physical,
+            "!00000001",
+        ))
+        .unwrap();
+        let direct = node(&db).unwrap();
+        assert_eq!(direct.sf_tier, Some(0x29));
+        assert!(direct.sf_heard_at.is_some());
+
+        // A later relayed copy does not overwrite it.
+        db.apply(write_reception(
+            text_packet(3, 42, 0, "relayed again"),
+            sf(0x07),
+            DbSource::Physical,
+            "!00000001",
+        ))
+        .unwrap();
+        assert_eq!(node(&db).unwrap().sf_tier, Some(0x29));
+    }
+
+    #[test]
+    fn migration_v19_fills_node_sf_from_stored_receptions() {
+        let connection = Connection::open_in_memory().unwrap();
+        init_schema(&connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO packet_receptions
+                    (packet_id, from_num, to_num, channel, receiver, source, via_mqtt,
+                     rx_time, rx_sf_tier, hop_limit, hop_start, received_at)
+                 VALUES
+                    (1, 42, 0, 0, '!1', 'physical', 0, 100, 0x0B, 3, 3, 100),
+                    (2, 42, 0, 0, '!1', 'physical', 0, 100, 0x29, 3, 3, 200),
+                    (3, 42, 0, 0, '!1', 'physical', 0, 100, 0x07, 2, 3, 300),
+                    (4, 43, 0, 0, '!1', 'physical', 0, 100, 0x07, 1, 3, 300);
+                 DELETE FROM node_sf;
+                 PRAGMA user_version = 18;",
+            )
+            .unwrap();
+        init_schema(&connection).unwrap();
+        let rows: Vec<(i64, i64, i64)> = connection
+            .prepare("SELECT num, sf_tier, heard_at FROM node_sf ORDER BY num")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // Node 42's newest direct reception wins; node 43 was only relayed.
+        assert_eq!(rows, vec![(42, 0x29, 200)]);
+    }
+
+    #[test]
+    fn meshcore_node_sf_comes_only_from_direct_adverts() {
+        let db = database();
+        let with_sf = |write: DbWrite, value: u8| match write {
+            DbWrite::Raw(mut raw) => {
+                raw.sf_tier = Some(value);
+                DbWrite::Raw(raw)
+            }
+            other => other,
+        };
+        // Relayed once: path length 1, one hash byte.
+        let mut relayed = meshcore_advert([0x20, 0x0f], 2, "Rep One");
+        relayed[1] = 0x01;
+        relayed.insert(2, 0xAB);
+        db.apply(with_sf(meshcore_raw(relayed), 0x0C)).unwrap();
+        let nodes = db.query_jraw_nodes(Some(1), 10).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].sf_tier, None);
+
+        db.apply(with_sf(meshcore_raw(meshcore_advert([0x20, 0x0f], 2, "Rep One")), 0x08))
+            .unwrap();
+        let nodes = db.query_jraw_nodes(Some(1), 10).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].sf_tier, Some(0x08));
+    }
+
+    #[test]
+    fn reception_matrix_keeps_the_first_copy_per_receiver() {
+        let db = database();
+        let reception = |id, snr, source, receiver: &str| {
+            write_reception(with_snr(text_packet(id, 42, 0, "m"), snr), sf(0x0B), source, receiver)
+        };
+        db.apply(reception(1, 4.0, DbSource::Physical, "!00000001")).unwrap();
+        db.apply(reception(1, 9.0, DbSource::Physical, "!00000001")).unwrap();
+        db.apply(reception(1, -3.0, DbSource::Mqtt, "!00000002")).unwrap();
+        db.apply(reception(2, 1.0, DbSource::Mqtt, "!00000002")).unwrap();
+        // Node 42 reporting its own packet: a cell, but not counted as heard.
+        db.apply(reception(2, 0.0, DbSource::Physical, "!0000002a")).unwrap();
+
+        let matrix = db.query_reception_matrix(10).unwrap();
+        assert_eq!(
+            matrix.receivers,
+            vec![
+                MatrixReceiver {
+                    receiver: "!00000001".to_owned(),
+                    source: "physical".to_owned(),
+                    packets: 1,
+                },
+                MatrixReceiver {
+                    receiver: "!0000002a".to_owned(),
+                    source: "physical".to_owned(),
+                    packets: 0,
+                },
+                MatrixReceiver {
+                    receiver: "!00000002".to_owned(),
+                    source: "mqtt".to_owned(),
+                    packets: 2,
+                },
+            ]
+        );
+        assert_eq!(matrix.packets.len(), 2);
+        assert_eq!(matrix.packets[0].packet_id, 2);
+        assert_eq!(matrix.packets[0].cells.len(), 2);
+        let first = &matrix.packets[1];
+        assert_eq!(first.packet_id, 1);
+        assert_eq!(first.portnum_name.as_deref(), Some("TEXT_MESSAGE_APP"));
+        assert_eq!(first.cells.len(), 2);
+        let lora = &first.cells[0];
+        assert_eq!(lora.receiver, "!00000001");
+        assert_eq!(lora.copies, 2);
+        assert_eq!(lora.rx_snr, Some(4.0), "the first copy, not the best one");
+        assert_eq!(lora.diagnostics.rx_sf_tier, Some(0x0B));
+        assert_eq!((lora.hop_start, lora.hop_limit), (Some(3), Some(2)));
+        assert_eq!(first.cells[1].source, "mqtt");
+        assert_eq!(first.cells[1].copies, 1);
+
+        let json = serde_json::to_value(lora).unwrap();
+        assert_eq!(json["rx_sf_tier"], 0x0B);
+        assert!(db.query_reception_matrix(10).is_ok());
     }
 
     #[test]
@@ -7085,7 +7501,7 @@ PRAGMA user_version = 1;
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 18);
+        assert_eq!(version, 19);
         let packets: i64 = connection
             .query_row("SELECT COUNT(*) FROM packets", [], |row| row.get(0))
             .unwrap();
@@ -7139,6 +7555,8 @@ PRAGMA user_version = 1;
             ("packets", "rx_sf_tier"),
             ("packet_receptions", "rx_sf_tier"),
             ("messages", "rx_sf_tier"),
+            ("node_sf", "sf_tier"),
+            ("jraw_nodes", "sf_tier"),
         ] {
             assert!(
                 column_exists(&connection, table, column).unwrap(),

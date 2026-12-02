@@ -13,10 +13,12 @@ mod util;
 pub use db::{
     run_writer, ChannelCount, ChannelInfo, ChannelNodeCount, CountBucket, Database, DbReceiver,
     DbSource, DbWrite, DirectNode, DiscoverRequest, DiscoverResponse, FrameReception, HashMatch,
-    HourBucket, JrawNode, JrawStats, LastHopMatch, MeshCoreReception, MeshCoreRelay,
+    HourBucket, JrawNode, JrawStats, LastHopMatch, MatrixCell, MatrixPacket, MatrixReceiver,
+    MeshCoreReception, MeshCoreRelay,
     MeshCoreRelaySample, MeshCoreRelayStats, MeshCoreTraceEntry, Message, MqttGateway, Node,
     NodeCount, NodeName, PacketFilter, PacketFilterOption, PacketFilterOptions, PacketListEntry,
-    PacketRow, RawFilter, RawFilterOptions, RawFrame, Reception, RxDiagnostics, Stats, Totals,
+    PacketRow, RawFilter, RawFilterOptions, RawFrame, Reception, ReceptionMatrix, RxDiagnostics,
+    Stats, Totals,
     TraceCopy, TraceHop, Traceroute,
 };
 pub use mqtt_source::{run as run_mqtt_source, GatewayFilter};

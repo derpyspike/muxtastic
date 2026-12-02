@@ -148,7 +148,7 @@
           <thead><tr>
             <th data-sort="name">Node</th><th data-sort="id">ID</th>
             <th data-sort="last_heard">Last heard</th><th data-sort="snr" class="num">SNR</th>
-            <th data-sort="hops" class="num">Hops</th><th data-sort="battery" class="num">Battery</th>
+            <th data-sort="hops" class="num">Hops</th><th data-sort="sf" title="Spreading factor of the last packet heard directly (0 hops) from the node">SF</th><th data-sort="battery" class="num">Battery</th>
             <th data-sort="role">Role</th><th data-sort="hardware">Hardware</th>
             <th data-sort="channel">Channel</th><th data-sort="position">Position</th>
             <th data-sort="via">Gateways</th>
@@ -159,7 +159,7 @@
       <div class="table-wrap" id="nodes-jraw-table" hidden>
         <table class="wide">
           <thead><tr>
-            <th data-jsort="name">Node</th><th data-jsort="hash">Hash</th><th data-jsort="type">Type</th><th data-jsort="gateway">Gateway</th>
+            <th data-jsort="name">Node</th><th data-jsort="hash">Hash</th><th data-jsort="type">Type</th><th data-jsort="sf" title="Spreading factor of the last advert heard directly (empty path) from the node">SF</th><th data-jsort="gateway">Gateway</th>
             <th data-jsort="frames" class="num">Frames</th><th data-jsort="first_heard">First heard</th><th data-jsort="last_heard">Last heard</th><th data-jsort="position">Position</th><th data-jsort="key">Public key</th>
           </tr></thead>
           <tbody id="nodes-jraw-body"></tbody>
@@ -169,8 +169,16 @@
 
     <section id="tab-map" class="panel">
       <div class="toolbar">
-        <label class="toggle"><input type="checkbox" id="map-meshtastic" checked> <span class="map-dot meshtastic"></span>Meshtastic</label>
-        <label class="toggle"><input type="checkbox" id="map-meshcore" checked> MeshCore: <span class="map-dot repeater"></span>repeaters <span class="map-dot room"></span>rooms <span class="map-dot meshcore"></span>others</label>
+        <label class="toggle"><input type="checkbox" id="map-meshtastic" checked> Meshtastic</label>
+        <label class="toggle"><input type="checkbox" id="map-meshcore" checked> MeshCore</label>
+        <select id="map-role" aria-label="Role"><option value="">All roles and types</option></select>
+        <select id="map-channel" aria-label="Channel"><option value="">All channels</option></select>
+        <select id="map-sf" aria-label="Spreading factor"><option value="">Any SF</option></select>
+        <select id="map-via" aria-label="Heard via">
+          <option value="">LoRa and MQTT</option>
+          <option value="lora">Heard on LoRa</option>
+          <option value="mqtt">Only via MQTT</option>
+        </select>
         <select id="map-max-age" aria-label="Last heard">
           <option value="">Heard at any time</option>
           <option value="3600">Heard in the last hour</option>
@@ -182,6 +190,7 @@
         <span class="bad-value" id="map-invalid" hidden></span>
         <span class="muted" id="map-note"></span>
       </div>
+      <div class="map-legend" id="map-legend"></div>
       <div id="map" class="map"></div>
     </section>
 
@@ -257,11 +266,27 @@
     </section>
 
     <section id="tab-receptions" class="panel">
+      <div class="subtabs" id="receptions-view" role="tablist" aria-label="View">
+        <button type="button" data-view="live" class="active" role="tab" aria-selected="true">Live</button>
+        <button type="button" data-view="matrix" role="tab" aria-selected="false">Matrix</button>
+      </div>
       <div class="toolbar">
         <button id="receptions-refresh" class="button">Refresh</button>
+        <select id="matrix-limit" aria-label="Packets shown" hidden>
+          <option value="50">Last 50 packets</option>
+          <option value="100" selected>Last 100 packets</option>
+          <option value="200">Last 200 packets</option>
+          <option value="500">Last 500 packets</option>
+        </select>
+        <label class="toggle" id="matrix-mqtt-toggle" hidden><input type="checkbox" id="matrix-mqtt" checked> MQTT columns</label>
+        <label class="toggle" id="matrix-diag-toggle" hidden><input type="checkbox" id="matrix-diag"> Δf · CR · SF</label>
         <span class="muted" id="receptions-count"></span>
       </div>
       <div id="receptions-list" class="raw-list"></div>
+      <div id="receptions-matrix" hidden>
+        <p class="muted matrix-note">Meshtastic packets, newest first. Each column is one receiver (your radios first, then MQTT gateways); a cell shows the first copy that receiver heard: RSSI · SNR, hops used/start, and ×n when it heard more copies. Hover a cell for the details.</p>
+        <div class="table-wrap matrix-wrap"><table class="matrix" id="matrix-table"></table></div>
+      </div>
     </section>
 
     <section id="tab-traces" class="panel">

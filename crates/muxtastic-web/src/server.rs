@@ -20,7 +20,7 @@ use tracing::info;
 use crate::db::{
     Database, DirectNode, JrawNode, JrawStats, MeshCoreRelayStats, MeshCoreTraceEntry, Message,
     MqttGateway, Node, NodeName, PacketFilter, PacketFilterOptions, PacketListEntry, PacketRow,
-    RawFilter, RawFilterOptions, RawFrame, Reception, RelaySample, RelayStats, Stats, Traceroute,
+    RawFilter, RawFilterOptions, RawFrame, Reception, ReceptionMatrix, RelaySample, RelayStats, Stats, Traceroute,
 };
 
 /// One physical node in the multi-node status payload.
@@ -170,6 +170,7 @@ fn router(state: WebState) -> Router {
         .route("/api/raw-filters", get(api_raw_filters))
         .route("/api/channels", get(api_channels))
         .route("/api/receptions", get(api_receptions))
+        .route("/api/reception-matrix", get(api_reception_matrix))
         .route("/api/traceroutes", get(api_traceroutes))
         .route("/api/direct-nodes", get(api_direct_nodes))
         .route("/api/mqtt-gateways", get(api_mqtt_gateways))
@@ -670,6 +671,20 @@ struct ReceptionsQuery {
     from_num: Option<i64>,
     packet_id: Option<i64>,
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ReceptionMatrixQuery {
+    limit: Option<usize>,
+}
+
+async fn api_reception_matrix(
+    State(state): State<WebState>,
+    Query(query): Query<ReceptionMatrixQuery>,
+) -> Result<Json<ReceptionMatrix>, ApiError> {
+    let limit = query.limit.unwrap_or(100);
+    let matrix = blocking(state.db.clone(), move |db| db.query_reception_matrix(limit)).await?;
+    Ok(Json(matrix))
 }
 
 async fn api_receptions(

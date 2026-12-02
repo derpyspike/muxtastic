@@ -24,6 +24,9 @@
 
 * { box-sizing: border-box; scrollbar-color: var(--surface1) var(--panel-2); }
 
+/* Class display rules (flex, inline-flex…) must not override the hidden attribute. */
+[hidden] { display: none !important; }
+
 body {
   margin: 0;
   background: radial-gradient(1200px 500px at 20% -10%, #302d41 0%, var(--bg) 55%);
@@ -350,10 +353,6 @@ th[data-sort]:focus-visible, th[data-jsort]:focus-visible, .subtabs button:focus
 /* Map */
 .map { height: calc(100vh - 230px); min-height: 360px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel-2); z-index: 0; }
 .map-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; border: 1px solid var(--panel-2); }
-.map-dot.meshtastic { background: var(--green); }
-.map-dot.repeater { background: var(--blue); }
-.map-dot.room { background: var(--purple); }
-.map-dot.meshcore { background: var(--peach); }
 /* Leaflet's stylesheet loads after this one, hence the extra .map specificity. */
 .map.leaflet-container { font: inherit; background: var(--panel-2); }
 .map .leaflet-popup-content-wrapper, .map .leaflet-popup-tip, .map .leaflet-tooltip { background: var(--panel); color: var(--text); border: 1px solid var(--border); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5); }
@@ -383,3 +382,28 @@ th[data-sort]:focus-visible, th[data-jsort]:focus-visible, .subtabs button:focus
 .region-tag { white-space: nowrap; }
 .trace-node.pending { opacity: 0.5; border-style: dashed; }
 .relay-note { font-size: 12px; margin: 4px 0 8px; }
+
+/* Reception matrix: packets × receivers. */
+.matrix-note { margin: 0 0 10px; font-size: 12px; }
+.matrix-wrap { max-height: 75vh; overflow: auto; padding: 0; }
+table.matrix { border-collapse: separate; border-spacing: 0; font-size: 12px; }
+table.matrix th, table.matrix td { padding: 4px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+table.matrix thead th { position: sticky; top: 0; z-index: 2; background: var(--panel-2); vertical-align: bottom; }
+table.matrix th.matrix-col { text-align: center; min-width: 76px; }
+table.matrix th.matrix-col.lora { border-top: 2px solid var(--green); }
+table.matrix th.matrix-col.mqtt { border-top: 2px solid var(--blue); }
+table.matrix th.matrix-col div.muted { font-weight: 400; font-size: 11px; }
+table.matrix td.matrix-cell, table.matrix td.matrix-empty { text-align: center; font-variant-numeric: tabular-nums; border-left: 1px solid var(--border); }
+table.matrix td.matrix-cell div.muted { font-size: 11px; }
+table.matrix td.matrix-empty { color: var(--surface1); }
+table.matrix td.matrix-own { color: var(--muted); font-style: italic; font-size: 11px; }
+table.matrix td.q-good { background: rgba(166, 227, 161, 0.16); }
+table.matrix td.q-ok { background: rgba(249, 226, 175, 0.13); }
+table.matrix td.q-weak { background: rgba(250, 179, 135, 0.13); }
+table.matrix td.matrix-bad { box-shadow: inset 0 0 0 2px var(--red); }
+table.matrix .matrix-diag { font-size: 10px; }
+table.matrix tbody tr:hover td { filter: brightness(1.25); }
+
+.map-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12px; margin: -4px 0 10px; color: var(--text); }
+.map-legend-group { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
+.map-legend .map-dot { vertical-align: -1px; }
