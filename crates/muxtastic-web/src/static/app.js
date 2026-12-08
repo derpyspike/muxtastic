@@ -1,3 +1,12 @@
+/**
+ * Rows drawn per step in the big lists. The browser lays out a 12-column row
+ * in ~0.55 ms (measured: 2,674 nodes took 1.6 s), so all at once is slow.
+ */
+const LIST_PAGE = 200;
+/** Packets fetched per step, and the most the server returns. */
+const PACKET_PAGE = 150;
+const PACKET_MAX = 500;
+
 const state = {
   tab: "stats",
   channel: "",
@@ -23,6 +32,11 @@ const state = {
   nodeNamesVersion: 0,
   uiConfig: null,
   mapMeshtastic: true,
+  mapAircraft: true,
+  aircraftMaxAge: "3600",
+  aircraftSearch: "",
+  /** ICAO (hex) whose frames are listed, or null for all. */
+  aircraftIcao: null,
   mapMeshCore: true,
   mapMaxAge: "",
   /** Role tick-box keys (`mt:<role>`, `mc:<type>`) the viewer unticked. */
@@ -34,7 +48,24 @@ const state = {
   matrixLimit: "100",
   matrixMqtt: true,
   matrixDiag: false,
+  matrixNetworks: new Set(["meshtastic"]),
   statsFamily: "mt",
+  /** Rows of the node list drawn, and the filters they were counted for. */
+  nodeShow: LIST_PAGE,
+  nodeShowKey: "",
+  /** Packets fetched for the Packets tab, and the filters they were counted for. */
+  packetLimit: PACKET_PAGE,
+  packetLimitKey: "",
+  /** Mesh Stats chart window: `range` seconds ending at `end` (null = now). */
+  statsRange: { range: 86400, end: null },
+  /** Latest `/api/hourly-breakdown` per stats family, as the page shows it. */
+  breakdowns: {},
+  /** Series labels hidden per chart (`<family>:<chart key>`). */
+  chartHidden: new Map(),
+  /** "bars" (default) or "lines" per chart. */
+  chartModes: new Map(),
+  /** The chart open large: { family, key, data, sort, dir }, or null. */
+  chartView: null,
   jrawPayload: "",
   jrawRoute: "",
   jrawChannel: "",
@@ -54,6 +85,14 @@ const state = {
 const $ = (id) => document.getElementById(id);
 
 const POLL_INTERVAL_MS = 3000;
+/**
+ * Tabs whose lists are big (thousands of table rows, MB-sized answers) poll
+ * this often instead; the status header keeps updating every POLL_INTERVAL_MS.
+ */
+const SLOW_POLL_MS = 15000;
+const SLOW_POLL_TABS = new Set(["nodes", "map", "packets"]);
+/** Filter option lists change slowly: reuse a fetched one this long. */
+const FILTER_MAX_AGE_MS = 30000;
 const FETCH_TIMEOUT_MS = 15000;
 const NODE_NAMES_MAX_AGE_MS = 30000;
 const SEARCH_DEBOUNCE_MS = 150;
@@ -481,6 +520,7 @@ async function getJson(url, signal) {
     const response = await fetch(url, { cache: "no-store", headers, signal: controller.signal });
     if (response.status === 304 && cached) {
       jsonCache.delete(url);
+      cached.fetchedAt = Date.now();
       jsonCache.set(url, cached);
       return cached.data;
     }
@@ -489,7 +529,7 @@ async function getJson(url, signal) {
     const etag = response.headers.get("ETag");
     jsonCache.delete(url);
     if (etag) {
-      jsonCache.set(url, { etag, data });
+      jsonCache.set(url, { etag, data, fetchedAt: Date.now() });
       // Oldest first: keep the cache to the most recent URLs.
       while (jsonCache.size > JSON_CACHE_ENTRIES) jsonCache.delete(jsonCache.keys().next().value);
     }
@@ -511,6 +551,35 @@ async function fetchJson(run, url) {
   const data = await getJson(url, run ? run.signal : undefined);
   if (run && run.signal.aborted) throw new DOMException("superseded", "AbortError");
   return data;
+}
+
+/** fetchJson, but a response fetched within `maxAgeMs` is reused without asking. */
+async function fetchJsonMaxAge(run, url, maxAgeMs) {
+  const cached = jsonCache.get(url);
+  if (cached && Date.now() - cached.fetchedAt < maxAgeMs) return cached.data;
+  return fetchJson(run, url);
+}
+
+/**
+ * A last row under a long list: how many rows are drawn, and buttons for the
+ * next page and for everything. `onMore`/`onAll` redraw the list.
+ */
+function listMoreRow(shown, total, colSpan, unit, onMore, onAll) {
+  const row = element("tr", "list-more");
+  const cell = element("td", "");
+  cell.colSpan = colSpan;
+  cell.appendChild(element("span", "muted", `Showing ${fmtNum(shown)} of ${fmtNum(total)} ${unit}. `));
+  const more = element("button", "button", `Show ${fmtNum(Math.min(LIST_PAGE, total - shown))} more`);
+  more.type = "button";
+  more.addEventListener("click", onMore);
+  cell.appendChild(more);
+  const all = element("button", "button", `Show all ${fmtNum(total)}`);
+  all.type = "button";
+  all.title = "Draws every row: can take a second or more with thousands";
+  all.addEventListener("click", onAll);
+  cell.appendChild(all);
+  row.appendChild(cell);
+  return row;
 }
 
 function empty(text) {
@@ -585,31 +654,759 @@ function renderStatus(status) {
   $("db-note").textContent = status.database ? `database: ${status.database}` : "";
 }
 
-function renderHourly(buckets, containerId = "hourly", totalId = "hourly-total", unit = "packets") {
-  const container = $(containerId);
-  container.innerHTML = "";
-  const max = Math.max(1, ...buckets.map((bucket) => bucket.count));
-  const total = buckets.reduce((sum, bucket) => sum + bucket.count, 0);
-  $(totalId).textContent = `${fmtNum(total)} ${unit}`;
+/* ---------- Mesh Stats time charts ---------- */
 
-  const row = element("div", "bars-row");
-  for (const bucket of buckets) {
-    const bar = element("div", "bar");
-    const fill = element("span");
-    fill.style.height = `${Math.max(2, (bucket.count / max) * 100)}%`;
-    const label = `${fmtNum(bucket.count)} ${unit} · ${new Date(bucket.hour_start * 1000).toLocaleString()}`;
-    bar.title = label;
-    bar.appendChild(fill);
-    row.appendChild(bar);
-  }
-  container.appendChild(row);
+/** Time ranges offered for the Mesh Stats charts: [seconds, button label]. */
+const RANGE_PRESETS = [
+  [3600, "1h"],
+  [6 * 3600, "6h"],
+  [86400, "24h"],
+  [3 * 86400, "3d"],
+  [7 * 86400, "7d"],
+  [30 * 86400, "30d"],
+];
+/** Same limits as the server (BREAKDOWN_RANGE_SECS). */
+const RANGE_MIN_SECS = 300;
+const RANGE_MAX_SECS = 90 * 86400;
+/** Most buckets per chart on the page; the large view asks for more. */
+const PANEL_BUCKETS = 60;
+const VIEW_BUCKETS_MIN = 60;
+const VIEW_BUCKETS_MAX = 300;
+const PANEL_HEIGHT = 150;
+const RANGE_STORAGE_KEY = "muxtastic.statsRange";
+const TOTAL_COLOR = "#89b4fa";
+const CHART_PAD = { left: 46, right: 10, top: 10, bottom: 22 };
+/** Spacing between x-axis labels, smallest first; one is picked per width. */
+const LABEL_INTERVALS = [60, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800];
+const SVG_NS = "http://www.w3.org/2000/svg";
 
-  const labels = element("div", "bar-labels");
-  for (let index = 0; index < buckets.length; index += 1) {
-    const cell = element("div", "", index % 4 === 0 ? new Date(buckets[index].hour_start * 1000).toLocaleTimeString([], { hour: "2-digit" }) : "");
-    labels.appendChild(cell);
+/** True while a drag-to-zoom is in progress: polls must not redraw under it. */
+let chartDragging = false;
+/** Where the pointer last was over a chart, to keep its tooltip across redraws. */
+let chartPointer = null;
+
+function nowSecs() {
+  return Math.floor(Date.now() / 1000);
+}
+
+function storedStatsRange() {
+  try {
+    const value = Number(localStorage.getItem(RANGE_STORAGE_KEY));
+    if (RANGE_PRESETS.some(([secs]) => secs === value)) return value;
+  } catch {
+    // Storage blocked: the default range it is.
   }
-  container.appendChild(labels);
+  return 86400;
+}
+
+/** "30 min", "1 hour", "3 h", "1 day", "2 days". */
+function fmtStep(secs) {
+  if (secs % 86400 === 0) return secs === 86400 ? "1 day" : `${secs / 86400} days`;
+  if (secs % 3600 === 0) return secs === 3600 ? "1 hour" : `${secs / 3600} h`;
+  return `${Math.round(secs / 60)} min`;
+}
+
+/** "24 hours", "7 days", "1 hour", "45 min". */
+function fmtSpan(secs) {
+  if (secs >= 2 * 86400 && secs % 86400 === 0) return `${secs / 86400} days`;
+  if (secs >= 3600 && secs % 3600 === 0) return secs === 3600 ? "1 hour" : `${secs / 3600} hours`;
+  if (secs >= 3600) return `${(secs / 3600).toFixed(1)} hours`;
+  return `${Math.round(secs / 60)} min`;
+}
+
+function fmtWhen(secs) {
+  return new Date(secs * 1000).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+/** One bucket for a tooltip: "Thu 3 Dec, 10:00 – 10:30" or "Thu 3 Dec". */
+function fmtBucket(start, step) {
+  const day = (secs) => new Date(secs * 1000).toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" });
+  const time = (secs) => new Date(secs * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (step === 86400) return day(start);
+  if (step > 86400) return `${day(start)} – ${day(start + step - 1)}`;
+  return `${day(start)}, ${time(start)} – ${time(start + step)}`;
+}
+
+/** Axis numbers: 950, 1.2k, 34k, 1.5M. */
+function fmtCompact(value) {
+  if (value >= 1e6) return `${+(value / 1e6).toFixed(1)}M`;
+  if (value >= 1e3) return `${+(value / 1e3).toFixed(value >= 1e4 ? 0 : 1)}k`;
+  return String(value);
+}
+
+/** 0, then whole round steps up to at least `max`. */
+function niceTicks(max) {
+  if (!(max > 0)) return [0, 1];
+  const raw = max / 4;
+  const power = 10 ** Math.floor(Math.log10(raw));
+  const step = Math.max(1, [1, 2, 2.5, 5, 10].map((m) => m * power).find((candidate) => candidate >= raw));
+  const ticks = [];
+  for (let value = 0; value < max + step; value += step) {
+    ticks.push(value);
+    if (value >= max) break;
+  }
+  return ticks;
+}
+
+function svgEl(tag, attributes = {}) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+  return node;
+}
+
+function breakdownKind(family) {
+  // ADS-B is 4: kind 3 is the Meshtastic raw feed elsewhere in the API.
+  return { mt: 0, mc: 1, rnode: 2, adsb: 4 }[family] ?? 0;
+}
+
+function breakdownUrl(family, buckets) {
+  const { range, end } = state.statsRange;
+  const params = new URLSearchParams({
+    kind: String(breakdownKind(family)),
+    range: String(range),
+    buckets: String(buckets),
+    tz: String(-new Date().getTimezoneOffset()),
+  });
+  if (end != null) params.set("end", String(end));
+  return `/api/hourly-breakdown?${params}`;
+}
+
+function rangeKey() {
+  return `${state.statsRange.range}|${state.statsRange.end ?? "now"}`;
+}
+
+function rangeTitle() {
+  return state.statsRange.end == null ? `last ${fmtSpan(state.statsRange.range)}` : "selected window";
+}
+
+/**
+ * Move the Mesh Stats charts to another window. `end` null follows the
+ * present; a window reaching into the future does too.
+ */
+function setStatsRange(next) {
+  const range = Math.min(RANGE_MAX_SECS, Math.max(RANGE_MIN_SECS, Math.round(next.range)));
+  let end = next.end == null ? null : Math.round(next.end);
+  if (end != null && end >= nowSecs() - 1) end = null;
+  state.statsRange = { range, end };
+  if (end == null && RANGE_PRESETS.some(([secs]) => secs === range)) {
+    try {
+      localStorage.setItem(RANGE_STORAGE_KEY, String(range));
+    } catch {
+      // Not remembered; nothing else depends on it.
+    }
+  }
+  updateRangeBars();
+  refreshActive(true);
+}
+
+/** The window currently shown ends here. */
+function rangeEnd() {
+  return state.statsRange.end ?? nowSecs();
+}
+
+function shiftRange(direction) {
+  const { range } = state.statsRange;
+  setStatsRange({ range, end: rangeEnd() + (direction * range) / 2 });
+}
+
+function zoomOutRange() {
+  const { range } = state.statsRange;
+  setStatsRange({ range: range * 2, end: rangeEnd() + range / 2 });
+}
+
+/** Preset buttons, earlier/later/zoom-out and the window label, in `container`. */
+function buildRangeBar(container) {
+  container.replaceChildren();
+  container.classList.add("range-bar");
+  const presets = element("div", "seg range-presets");
+  for (const [secs, label] of RANGE_PRESETS) {
+    const button = element("button", "", label);
+    button.type = "button";
+    button.dataset.range = String(secs);
+    button.title = `Last ${fmtSpan(secs)}`;
+    button.addEventListener("click", () => setStatsRange({ range: secs, end: null }));
+    presets.appendChild(button);
+  }
+  container.appendChild(presets);
+  const nav = element("div", "seg range-nav");
+  const navButton = (text, className, title, onClick) => {
+    const button = element("button", className, text);
+    button.type = "button";
+    button.title = title;
+    button.setAttribute("aria-label", title);
+    button.addEventListener("click", onClick);
+    nav.appendChild(button);
+  };
+  navButton("◀", "range-earlier", "Earlier (half a window back)", () => shiftRange(-1));
+  navButton("▶", "range-later", "Later (half a window forward)", () => shiftRange(1));
+  navButton("−", "range-out", "Zoom out (twice the window)", zoomOutRange);
+  navButton("now", "range-now", "Back to the present", () => setStatsRange({ range: state.statsRange.range, end: null }));
+  container.appendChild(nav);
+  container.appendChild(element("span", "range-label muted"));
+}
+
+function updateRangeBars() {
+  const { range, end } = state.statsRange;
+  for (const bar of document.querySelectorAll(".range-bar")) {
+    for (const button of bar.querySelectorAll("[data-range]")) {
+      const active = end == null && Number(button.dataset.range) === range;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+    bar.querySelector(".range-later").disabled = end == null;
+    bar.querySelector(".range-now").hidden = end == null;
+    bar.querySelector(".range-out").disabled = range >= RANGE_MAX_SECS;
+    const view = state.chartView;
+    const data = bar.id === "chart-dialog-range" && view ? view.data || state.breakdowns[view.family] : state.breakdowns[state.statsFamily];
+    // The last bucket of a live window ends in the future: say "now".
+    const span = data ? `${fmtWhen(data.start)} – ${data.end > nowSecs() ? "now" : fmtWhen(data.end)}` : "";
+    const label = end == null ? `last ${fmtSpan(range)}${span ? ` · ${span}` : ""}` : span || "selected window";
+    bar.querySelector(".range-label").textContent = data ? `${label} · ${fmtStep(data.step)} buckets` : label;
+  }
+}
+
+function seriesMuted(label, other) {
+  return other || /\((no key|unknown)\)$|^unknown$|^encrypted$/.test(label);
+}
+
+/**
+ * The charts of one breakdown: every packet or frame first, then one per
+ * property. Colours follow the legend order, the folded rest is grey.
+ */
+function breakdownPanels(data) {
+  const unit = data.unit;
+  const Unit = unit === "frames" ? "Frames" : "Packets";
+  const totals = data.totals || [];
+  const sum = totals.reduce((total, count) => total + count, 0);
+  const panels = [
+    {
+      key: "total",
+      title: `${Unit}, ${rangeTitle()}`,
+      note: unit === "frames" ? "every copy" : "",
+      total: sum,
+      series: [{ label: `all ${unit}`, counts: totals, total: sum, color: TOTAL_COLOR, other: false, muted: false }],
+    },
+  ];
+  for (const chart of data.charts || []) {
+    let named = 0;
+    panels.push({
+      key: chart.key,
+      title: `${Unit} ${chart.title.toLowerCase()}`,
+      note: chart.note,
+      total: chart.total,
+      series: chart.series.map((item) => ({
+        label: item.label,
+        counts: item.counts,
+        total: item.total,
+        other: item.other,
+        muted: seriesMuted(item.label, item.other),
+        color: item.other ? PIE_REMAINDER_COLOR : PIE_COLORS[named++ % PIE_COLORS.length],
+      })),
+    });
+  }
+  return panels;
+}
+
+function hiddenSeries(id) {
+  return state.chartHidden.get(id) || new Set();
+}
+
+/**
+ * Legend click, as in Grafana: a plain click shows only that series (again
+ * shows all), Ctrl/⌘/Shift-click adds or removes just that one.
+ */
+function toggleSeries(id, labels, label, additive) {
+  const hidden = new Set(hiddenSeries(id));
+  if (additive) {
+    if (hidden.has(label)) hidden.delete(label);
+    else hidden.add(label);
+  } else {
+    const isolated = labels.every((other) => (other === label ? !hidden.has(other) : hidden.has(other)));
+    hidden.clear();
+    if (!isolated) for (const other of labels) if (other !== label) hidden.add(other);
+  }
+  state.chartHidden.set(id, hidden);
+  const family = id.split(":")[0];
+  if (state.breakdowns[family]) renderBreakdown(family, state.breakdowns[family]);
+  if (state.chartView) renderChartView();
+}
+
+function chartMode(id) {
+  return state.chartModes.get(id) || "bars";
+}
+
+/** Stop watching the size of charts about to be removed. */
+function clearCharts(container) {
+  for (const wrap of container.querySelectorAll(".tchart")) wrap._chart?.observer.disconnect();
+}
+
+/**
+ * A time chart: stacked bars (or one line per series) over the buckets of
+ * `data`, with a y axis, a crosshair tooltip and drag-to-zoom. It draws at
+ * the width it is given and redraws when that changes.
+ */
+function timeChart({ uid, id, data, series, height, title }) {
+  const wrap = element("div", "tchart");
+  wrap.style.height = `${height}px`;
+  const tip = element("div", "tchart-tip");
+  tip.hidden = true;
+  wrap.appendChild(tip);
+  const ctx = { uid, id, data, series, height, title, wrap, tip, width: 0, layout: null, drag: null };
+  ctx.observer = new ResizeObserver(() => {
+    if (wrap.clientWidth && wrap.clientWidth !== ctx.width) drawTimeChart(ctx);
+  });
+  ctx.observer.observe(wrap);
+  wrap._chart = ctx;
+  bindChartPointer(ctx);
+  return wrap;
+}
+
+function drawTimeChart(ctx) {
+  const { data, wrap, height } = ctx;
+  const width = wrap.clientWidth;
+  if (!width) return;
+  ctx.width = width;
+  const slots = data.slots || [];
+  const count = slots.length;
+  const hidden = hiddenSeries(ctx.id);
+  const visible = ctx.series.filter((item) => !hidden.has(item.label));
+  const lines = chartMode(ctx.id) === "lines";
+  const sums = slots.map((_, slot) => visible.reduce((total, item) => total + (item.counts[slot] || 0), 0));
+  const peak = lines ? Math.max(0, ...visible.flatMap((item) => item.counts)) : Math.max(0, ...sums);
+  const ticks = niceTicks(peak);
+  const top = ticks[ticks.length - 1] || 1;
+  const left = CHART_PAD.left;
+  const right = width - CHART_PAD.right;
+  const plotTop = CHART_PAD.top;
+  const bottom = height - CHART_PAD.bottom;
+  const slotWidth = (right - left) / Math.max(1, count);
+  const y = (value) => bottom - (value / top) * (bottom - plotTop);
+  const total = visible.reduce((sum, item) => sum + item.total, 0);
+
+  const svg = svgEl("svg", { width, height, role: "img", "aria-label": `${ctx.title}: ${fmtNum(total)} ${data.unit}, ${fmtStep(data.step)} buckets` });
+  for (const tick of ticks) {
+    svg.appendChild(svgEl("line", { class: "grid", x1: left, x2: right, y1: y(tick), y2: y(tick) }));
+    const label = svgEl("text", { x: left - 6, y: y(tick) + 3, "text-anchor": "end" });
+    label.textContent = fmtCompact(tick);
+    svg.appendChild(label);
+  }
+
+  // X labels on round local times, as far apart as the width needs.
+  const offset = -new Date().getTimezoneOffset() * 60;
+  const interval = LABEL_INTERVALS.find((secs) => secs >= data.step && secs % data.step === 0 && (secs / data.step) * slotWidth >= 64) || LABEL_INTERVALS[LABEL_INTERVALS.length - 1];
+  const multiDay = data.end - data.start > 86400;
+  slots.forEach((start, slot) => {
+    if ((start + offset) % interval !== 0) return;
+    const x = left + slot * slotWidth;
+    svg.appendChild(svgEl("line", { class: "axis", x1: x, x2: x, y1: bottom, y2: bottom + 4 }));
+    const date = new Date(start * 1000);
+    const midnight = (start + offset) % 86400 === 0;
+    const label = svgEl("text", { x, y: height - 6, "text-anchor": slot === 0 ? "start" : "middle" });
+    label.textContent = data.step >= 86400 || (multiDay && midnight)
+      ? date.toLocaleDateString([], { day: "numeric", month: "short" })
+      : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    if (multiDay && midnight) label.setAttribute("class", "day");
+    svg.appendChild(label);
+  });
+
+  const band = svgEl("rect", { class: "band", x: 0, y: plotTop, width: slotWidth, height: bottom - plotTop, visibility: "hidden" });
+  svg.appendChild(band);
+  if (lines) {
+    for (const item of visible) {
+      const points = item.counts.map((value, slot) => `${(left + (slot + 0.5) * slotWidth).toFixed(1)},${y(value || 0).toFixed(1)}`);
+      svg.appendChild(svgEl("polyline", { points: points.join(" "), fill: "none", stroke: item.color, "stroke-width": 1.6, "stroke-linejoin": "round" }));
+    }
+  } else {
+    const gap = slotWidth > 5 ? Math.min(2, slotWidth * 0.2) : 0;
+    slots.forEach((_, slot) => {
+      let below = 0;
+      for (const item of visible) {
+        const value = item.counts[slot] || 0;
+        if (!value) continue;
+        svg.appendChild(svgEl("rect", {
+          x: (left + slot * slotWidth + gap / 2).toFixed(1),
+          y: y(below + value).toFixed(1),
+          width: Math.max(0.5, slotWidth - gap).toFixed(1),
+          height: Math.max(0.5, y(below) - y(below + value)).toFixed(1),
+          fill: item.color,
+        }));
+        below += value;
+      }
+    });
+  }
+  svg.appendChild(svgEl("line", { class: "axis", x1: left, x2: right, y1: bottom, y2: bottom }));
+  if (!(peak > 0)) {
+    const note = svgEl("text", { class: "empty-note", x: (left + right) / 2, y: (plotTop + bottom) / 2, "text-anchor": "middle" });
+    note.textContent = ctx.series.length && !visible.length ? "Every series is hidden: click one in the legend" : `No ${data.unit} in this window`;
+    svg.appendChild(note);
+  }
+  const cross = svgEl("line", { class: "cross", y1: plotTop, y2: bottom, visibility: "hidden" });
+  const selection = svgEl("rect", { class: "sel", y: plotTop, height: bottom - plotTop, visibility: "hidden" });
+  svg.appendChild(cross);
+  svg.appendChild(selection);
+
+  ctx.svg?.remove();
+  wrap.insertBefore(svg, ctx.tip);
+  ctx.svg = svg;
+  ctx.layout = { left, right, slotWidth, count, band, cross, selection, visible, lines, sums };
+  if (chartPointer && chartPointer.uid === ctx.uid) showChartHover(ctx, chartPointer.clientX);
+}
+
+function chartSlotAt(ctx, clientX) {
+  const { left, right, slotWidth, count } = ctx.layout;
+  const x = clientX - ctx.svg.getBoundingClientRect().left;
+  return {
+    x,
+    slot: Math.max(0, Math.min(count - 1, Math.floor((x - left) / slotWidth))),
+    inside: x >= left && x <= right,
+  };
+}
+
+function showChartHover(ctx, clientX) {
+  const layout = ctx.layout;
+  if (!layout || !layout.count) return;
+  const { slot, x } = chartSlotAt(ctx, clientX);
+  const { left, slotWidth, band, cross } = layout;
+  band.setAttribute("x", left + slot * slotWidth);
+  band.setAttribute("width", slotWidth);
+  band.setAttribute("visibility", "visible");
+  cross.setAttribute("x1", left + (slot + 0.5) * slotWidth);
+  cross.setAttribute("x2", left + (slot + 0.5) * slotWidth);
+  cross.setAttribute("visibility", "visible");
+
+  const { data, tip } = ctx;
+  tip.replaceChildren(element("div", "tip-title", fmtBucket(data.slots[slot], data.step)));
+  const rows = layout.visible
+    .map((item) => ({ item, value: item.counts[slot] || 0 }))
+    .filter((row) => row.value > 0)
+    .sort((a, b) => b.value - a.value);
+  for (const { item, value } of rows) {
+    const row = element("div", "tip-row");
+    const swatch = element("span", "swatch");
+    swatch.style.background = item.color;
+    row.appendChild(swatch);
+    row.appendChild(element("span", item.muted ? "muted" : "", item.label));
+    row.appendChild(element("b", "", fmtNum(value)));
+    tip.appendChild(row);
+  }
+  if (!rows.length) tip.appendChild(element("div", "muted", `no ${data.unit}`));
+  if (layout.visible.length > 1) {
+    const sum = element("div", "tip-row tip-total");
+    sum.appendChild(element("span", "", "Total"));
+    sum.appendChild(element("b", "", `${fmtNum(layout.sums[slot])} ${data.unit}`));
+    tip.appendChild(sum);
+  }
+  if (data.end > nowSecs() && slot === layout.count - 1) tip.appendChild(element("div", "muted tip-note", "still filling"));
+  tip.hidden = false;
+  const room = ctx.wrap.clientWidth;
+  const wide = tip.offsetWidth;
+  const place = x + 14 + wide <= room ? x + 14 : Math.max(0, x - 14 - wide);
+  tip.style.left = `${place}px`;
+}
+
+function hideChartHover(ctx) {
+  ctx.tip.hidden = true;
+  if (!ctx.layout) return;
+  ctx.layout.band.setAttribute("visibility", "hidden");
+  ctx.layout.cross.setAttribute("visibility", "hidden");
+}
+
+function drawChartSelection(ctx) {
+  const { selection, left, slotWidth } = ctx.layout;
+  if (!ctx.drag) {
+    selection.setAttribute("visibility", "hidden");
+    return;
+  }
+  const from = Math.min(ctx.drag.from, ctx.drag.to);
+  const to = Math.max(ctx.drag.from, ctx.drag.to);
+  selection.setAttribute("x", left + from * slotWidth);
+  selection.setAttribute("width", (to - from + 1) * slotWidth);
+  selection.setAttribute("visibility", "visible");
+}
+
+function bindChartPointer(ctx) {
+  const { wrap } = ctx;
+  wrap.addEventListener("pointermove", (event) => {
+    if (!ctx.layout) return;
+    chartPointer = { uid: ctx.uid, clientX: event.clientX };
+    if (ctx.drag) {
+      ctx.drag.to = chartSlotAt(ctx, event.clientX).slot;
+      drawChartSelection(ctx);
+    }
+    showChartHover(ctx, event.clientX);
+  });
+  wrap.addEventListener("pointerleave", () => {
+    if (ctx.drag) return;
+    chartPointer = null;
+    hideChartHover(ctx);
+  });
+  wrap.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || !ctx.layout || !ctx.layout.count) return;
+    const at = chartSlotAt(ctx, event.clientX);
+    if (!at.inside) return;
+    ctx.drag = { from: at.slot, to: at.slot, startX: event.clientX };
+    chartDragging = true;
+    wrap.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+  const finish = (event, cancelled) => {
+    const drag = ctx.drag;
+    if (!drag) return;
+    ctx.drag = null;
+    chartDragging = false;
+    if (ctx.layout) drawChartSelection(ctx);
+    // A click (no real drag) only shows the tooltip.
+    if (cancelled || Math.abs(event.clientX - drag.startX) < 6) return;
+    const { slots, step } = ctx.data;
+    const start = slots[Math.min(drag.from, drag.to)];
+    const stop = slots[Math.max(drag.from, drag.to)] + step;
+    setStatsRange({ range: stop - start, end: stop - 1 });
+  };
+  wrap.addEventListener("pointerup", (event) => finish(event, false));
+  wrap.addEventListener("pointercancel", (event) => finish(event, true));
+}
+
+/** Clickable legend under a page chart. */
+function compactLegend(id, panel, unit) {
+  const legend = element("div", "breakdown-legend");
+  if (!panel.series.length) legend.appendChild(empty(`No ${unit} in this window.`));
+  const hidden = hiddenSeries(id);
+  const labels = panel.series.map((item) => item.label);
+  for (const item of panel.series) {
+    const entry = element("div", `entry${hidden.has(item.label) ? " off" : ""}`);
+    entry.tabIndex = 0;
+    entry.setAttribute("role", "button");
+    entry.setAttribute("aria-pressed", hidden.has(item.label) ? "false" : "true");
+    entry.title = "Click: show only this · Ctrl/⌘/Shift-click: show or hide it";
+    const swatch = element("span", "swatch");
+    swatch.style.background = item.color;
+    entry.appendChild(swatch);
+    entry.appendChild(element("span", item.muted ? "muted" : "", item.label));
+    entry.appendChild(element("b", "", fmtNum(item.total)));
+    entry.appendChild(element("span", "muted", fmtPercent(panel.total ? (item.total / panel.total) * 100 : 0)));
+    const toggle = (event) => toggleSeries(id, labels, item.label, event.ctrlKey || event.metaKey || event.shiftKey);
+    entry.addEventListener("click", toggle);
+    entry.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      toggle(event);
+    });
+    legend.appendChild(entry);
+  }
+  return legend;
+}
+
+/** Title, counts, the open-large button and the chart of one page panel. */
+function fillPanel(block, family, data, panel, withLegend, height = PANEL_HEIGHT) {
+  clearCharts(block);
+  const id = `${family}:${panel.key}`;
+  const head = element("div", "block-head");
+  head.appendChild(element("h2", "", panel.title));
+  const tools = element("div", "panel-tools");
+  tools.appendChild(element("span", "muted", `${fmtNum(panel.total)} · per ${fmtStep(data.step)}`));
+  const expand = element("button", "panel-expand", "⤢");
+  expand.type = "button";
+  expand.title = "Open large: zoom, hover, per-series totals";
+  expand.setAttribute("aria-label", `Open ${panel.title} large`);
+  expand.addEventListener("click", () => openChartView(family, panel.key));
+  tools.appendChild(expand);
+  head.appendChild(tools);
+  block.replaceChildren(head);
+  if (panel.note) block.appendChild(element("div", "muted panel-note", panel.note));
+  block.appendChild(timeChart({ uid: id, id, data, series: panel.series, height, title: panel.title }));
+  if (withLegend) block.appendChild(compactLegend(id, panel, data.unit));
+}
+
+/** Every Mesh Stats chart of one family, from `/api/hourly-breakdown`. */
+function renderBreakdown(family, data) {
+  const panels = breakdownPanels(data);
+  // The Meshtastic total sits beside the channel pie: tall enough to match it.
+  fillPanel($(family === "mt" ? "mt-total-block" : "jraw-total-block"), family, data, panels[0], false, family === "mt" ? 330 : 200);
+  const container = $(family === "mt" ? "mt-breakdown" : "jraw-breakdown");
+  clearCharts(container);
+  container.replaceChildren();
+  for (const panel of panels.slice(1)) {
+    const block = element("section", "block");
+    fillPanel(block, family, data, panel, true);
+    container.appendChild(block);
+  }
+  updateRangeBars();
+}
+
+async function loadBreakdown(run, family) {
+  const data = await fetchJson(run, breakdownUrl(family, PANEL_BUCKETS));
+  state.breakdowns[family] = data;
+  // Redrawing would drop a selection being dragged; the next poll catches up.
+  if (!chartDragging) {
+    const target = family === "mt" ? "mt-breakdown" : "jraw-breakdown";
+    renderIfChanged(target, data, `${family}|${rangeKey()}`, () => renderBreakdown(family, data));
+  }
+  if (state.chartView && state.chartView.family === family) await loadChartView(run);
+}
+
+/* ---------- Large chart view ---------- */
+
+let chartViewToken = 0;
+
+function openChartView(family, key) {
+  state.chartView = { family, key, data: null, sort: "total", dir: "desc" };
+  const dialog = $("chart-dialog");
+  if (!dialog.open) dialog.showModal();
+  renderChartView();
+  loadChartView(null).catch((error) => {
+    if (error.name !== "AbortError") $("chart-dialog-sub").textContent = `Could not load: ${error.message}`;
+  });
+}
+
+async function loadChartView(run) {
+  const view = state.chartView;
+  if (!view) return;
+  const token = ++chartViewToken;
+  const width = $("chart-dialog-chart").clientWidth || 900;
+  const buckets = Math.max(VIEW_BUCKETS_MIN, Math.min(VIEW_BUCKETS_MAX, Math.floor(width / 5)));
+  const data = await fetchJson(run, breakdownUrl(view.family, buckets));
+  if (token !== chartViewToken || state.chartView !== view || chartDragging || view.data === data) return;
+  view.data = data;
+  renderChartView();
+}
+
+const VIEW_COLUMNS = [
+  ["label", "Series", ""],
+  ["total", "Total", "num"],
+  ["share", "%", "num"],
+  ["max", "Max", "num"],
+  ["mean", "Mean", "num"],
+  ["last", "Last", "num"],
+];
+
+function renderChartView() {
+  const view = state.chartView;
+  if (!view) return;
+  const data = view.data || state.breakdowns[view.family];
+  const chartBox = $("chart-dialog-chart");
+  const legendBox = $("chart-dialog-legend");
+  clearCharts(chartBox);
+  updateRangeBars();
+  for (const button of document.querySelectorAll("#chart-mode button")) {
+    const active = button.dataset.mode === chartMode(`${view.family}:${view.key}`);
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+  if (!data) {
+    chartBox.replaceChildren(empty("Loading…"));
+    legendBox.replaceChildren();
+    return;
+  }
+  const panel = breakdownPanels(data).find((candidate) => candidate.key === view.key);
+  if (!panel) {
+    $("chart-dialog-title").textContent = "Chart";
+    chartBox.replaceChildren(empty("This chart is not in the data any more."));
+    legendBox.replaceChildren();
+    return;
+  }
+  const id = `${view.family}:${view.key}`;
+  const network = view.family === "mt" ? "Meshtastic" : view.family === "mc" ? "MeshCore" : "Reticulum";
+  $("chart-dialog-title").textContent = `${network} · ${panel.title}`;
+  $("chart-dialog-sub").textContent = `${fmtNum(panel.total)} ${data.unit} · ${fmtStep(data.step)} buckets${data.step >= 7200 ? " (local time)" : ""}${panel.note ? ` · ${panel.note}` : ""}`;
+  const height = Math.round(Math.max(240, Math.min(520, window.innerHeight * 0.5)));
+  chartBox.replaceChildren(timeChart({ uid: `${id}:large`, id, data, series: panel.series, height, title: panel.title }));
+
+  // Grafana-style legend table: per-series totals, sortable, click to filter.
+  const hidden = hiddenSeries(id);
+  const labels = panel.series.map((item) => item.label);
+  const rows = panel.series.map((item) => ({
+    item,
+    label: item.label,
+    total: item.total,
+    share: panel.total ? (item.total / panel.total) * 100 : 0,
+    max: Math.max(0, ...item.counts),
+    mean: item.counts.length ? item.total / item.counts.length : 0,
+    last: item.counts[item.counts.length - 1] || 0,
+  }));
+  const direction = view.dir === "asc" ? 1 : -1;
+  rows.sort((a, b) => {
+    const left = a[view.sort];
+    const right = b[view.sort];
+    return (typeof left === "string" ? left.localeCompare(right) : left - right) * direction;
+  });
+  const table = element("table", "legend-table");
+  const headRow = document.createElement("tr");
+  for (const [key, label, className] of VIEW_COLUMNS) {
+    const th = element("th", `${className}${view.sort === key ? ` sorted${view.dir === "asc" ? " asc" : ""}` : ""}`.trim(), label);
+    th.tabIndex = 0;
+    if (key === "last") th.title = "The newest bucket; while the window reaches the present it is still filling";
+    if (key === "mean") th.title = `Average per ${fmtStep(data.step)} bucket`;
+    const sortBy = () => {
+      if (view.sort === key) view.dir = view.dir === "asc" ? "desc" : "asc";
+      else {
+        view.sort = key;
+        view.dir = key === "label" ? "asc" : "desc";
+      }
+      renderChartView();
+    };
+    th.addEventListener("click", sortBy);
+    th.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      sortBy();
+    });
+    headRow.appendChild(th);
+  }
+  const thead = document.createElement("thead");
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+  const body = document.createElement("tbody");
+  for (const row of rows) {
+    const tr = element("tr", hidden.has(row.label) ? "off" : "");
+    tr.tabIndex = 0;
+    tr.title = "Click: show only this · Ctrl/⌘/Shift-click: show or hide it";
+    const name = element("td", "legend-name");
+    const swatch = element("span", "swatch");
+    swatch.style.background = row.item.color;
+    name.appendChild(swatch);
+    name.appendChild(element("span", row.item.muted ? "muted" : "", row.label));
+    tr.appendChild(name);
+    tr.appendChild(element("td", "num", fmtNum(row.total)));
+    tr.appendChild(element("td", "num", fmtPercent(row.share)));
+    tr.appendChild(element("td", "num", fmtNum(row.max)));
+    tr.appendChild(element("td", "num", row.mean.toFixed(1)));
+    tr.appendChild(element("td", "num", fmtNum(row.last)));
+    const toggle = (event) => toggleSeries(id, labels, row.label, event.ctrlKey || event.metaKey || event.shiftKey);
+    tr.addEventListener("click", toggle);
+    tr.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      toggle(event);
+    });
+    body.appendChild(tr);
+  }
+  table.appendChild(body);
+  legendBox.replaceChildren(table);
+}
+
+function bindChartView() {
+  buildRangeBar($("stats-range-mt"));
+  buildRangeBar($("stats-range-jraw"));
+  buildRangeBar($("chart-dialog-range"));
+  state.statsRange = { range: storedStatsRange(), end: null };
+  updateRangeBars();
+  const dialog = $("chart-dialog");
+  $("chart-dialog-close").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => {
+    clearCharts($("chart-dialog-chart"));
+    state.chartView = null;
+    chartViewToken += 1;
+  });
+  for (const button of document.querySelectorAll("#chart-mode button")) {
+    button.addEventListener("click", () => {
+      const view = state.chartView;
+      if (!view) return;
+      const id = `${view.family}:${view.key}`;
+      state.chartModes.set(id, button.dataset.mode);
+      renderChartView();
+      if (state.breakdowns[view.family]) renderBreakdown(view.family, state.breakdowns[view.family]);
+    });
+  }
 }
 
 function renderCounts(tbodyId, buckets) {
@@ -789,7 +1586,6 @@ function renderStats(stats) {
     container.appendChild(card);
   }
 
-  renderHourly(data.stats.hourly);
   renderChannelPie(data.stats.channels, totals.packets);
   renderPortnumPie(data.stats.portnums, totals.packets);
   renderCounts("portnums", data.stats.portnums);
@@ -817,7 +1613,6 @@ function renderJrawStats(stats) {
     card.appendChild(element("div", "sub", item.sub));
     cards.appendChild(card);
   }
-  renderHourly(stats.hourly, "jraw-hourly", "jraw-hourly-total", "frames");
 
   const tables = $("jraw-stat-tables");
   tables.innerHTML = "";
@@ -869,8 +1664,171 @@ function renderJrawStats(stats) {
 
 async function loadJrawStats(run) {
   const family = state.statsFamily;
+  if (family === "adsb") {
+    const adsb = await fetchJson(run, "/api/adsb/stats");
+    renderIfChanged("jraw-stats", adsb, family, () => renderJrawStats(adsbStatsView(adsb)));
+    return;
+  }
   const stats = await fetchJson(run, `/api/jraw-stats?kind=${family === "mc" ? 1 : 2}`);
   renderIfChanged("jraw-stats", stats, family, () => renderJrawStats(stats));
+}
+
+/** Frame statuses that mean bad data (shown in red). */
+const ADSB_BAD_STATUS = new Set(["crc", "not_adsb", "bad_batch"]);
+
+/** /api/adsb/stats in the shape of the raw-feed stats view. */
+function adsbStatsView(adsb) {
+  const rows = (pairs) => {
+    const total = pairs.reduce((sum, [, count]) => sum + count, 0);
+    return {
+      total,
+      rows: pairs.map(([label, count]) => ({ label, count, percent: total ? (count * 100) / total : 0 })),
+    };
+  };
+  const statuses = rows(adsb.statuses.map(([status, count]) => [ADSB_BAD_STATUS.has(status) ? `${status} (bad data)` : status, count]));
+  const receivers = rows(adsb.gateways.map(([gateway, count]) => [gatewayLabel(gateway), count]));
+  const last = adsb.last_frame_ms ? `last frame ${fmtAgo(adsb.last_frame_ms / 1000)}` : "no frames yet";
+  return {
+    cards: [
+      { label: "Frames, last hour", value: adsb.frames_hour, sub: last },
+      { label: "Frames, last 24 h", value: adsb.frames_day, sub: "every receiver, every copy" },
+      { label: "Aircraft, last hour", value: adsb.aircraft_hour, sub: "distinct addresses" },
+      { label: "Aircraft, last 24 h", value: adsb.aircraft_day, sub: "distinct addresses" },
+    ],
+    tables: [
+      { title: "Frames by status", note: "last 24 h", pie: true, ...statuses },
+      { title: "Frames by receiver", note: "last 24 h", pie: false, ...receivers },
+    ],
+  };
+}
+
+const EMERGENCY_SQUAWKS = new Set(["7500", "7600", "7700"]);
+
+function fmtFeet(value) {
+  return value == null ? "—" : `${fmtNum(value)} ft`;
+}
+
+function fmtKnots(value) {
+  return value == null ? "—" : `${Math.round(value)} kt`;
+}
+
+function fmtDegrees(value) {
+  return value == null ? "—" : `${Math.round(value)}°`;
+}
+
+function aircraftMatches(plane, search) {
+  if (!search) return true;
+  const text = `${plane.callsign || ""} ${plane.icao} ${plane.squawk || ""}`.toLowerCase();
+  return text.includes(search);
+}
+
+async function loadAircraft(run) {
+  const icao = state.aircraftIcao;
+  const [aircraft, frames] = await Promise.all([
+    fetchJson(run, `/api/adsb/aircraft?max_age=${state.aircraftMaxAge}`),
+    fetchJson(run, `/api/adsb/frames?limit=150${icao ? `&icao=${icao}` : ""}`),
+  ]);
+  renderIfChanged("aircraft", aircraft, `${state.aircraftSearch}|${icao}`, () => renderAircraft(aircraft));
+  renderIfChanged("aircraft-frames", frames, icao || "", () => renderAdsbFrames(frames));
+}
+
+function renderAircraft(aircraft) {
+  const search = state.aircraftSearch.trim().toLowerCase();
+  const shown = aircraft.filter((plane) => aircraftMatches(plane, search));
+  const body = $("aircraft-list");
+  body.innerHTML = "";
+  const now = Date.now() / 1000;
+  let bad = 0;
+  for (const plane of shown) {
+    const row = document.createElement("tr");
+    row.className = "clickable";
+    if (plane.icao === state.aircraftIcao) row.classList.add("selected");
+    row.title = "Show this aircraft's frames";
+    row.addEventListener("click", () => {
+      state.aircraftIcao = state.aircraftIcao === plane.icao ? null : plane.icao;
+      refreshActive(true);
+    });
+    row.appendChild(element("td", plane.callsign ? "" : "muted", plane.callsign || "—"));
+    const icao = element("td", plane.non_icao ? "muted" : "", plane.icao);
+    if (plane.non_icao) icao.title = "not an ICAO aircraft address (TIS-B or anonymous)";
+    row.appendChild(icao);
+    const emergency = (plane.squawk && EMERGENCY_SQUAWKS.has(plane.squawk)) || (plane.emergency ?? 0) > 0;
+    const squawk = element("td", emergency ? "bad-value" : "", plane.squawk || "—");
+    if (emergency) squawk.title = `emergency state ${plane.emergency ?? "?"}`;
+    row.appendChild(squawk);
+    const altitude = plane.on_ground ? "ground" : fmtFeet(plane.altitude_ft) + (plane.altitude_gnss ? " GNSS" : "");
+    row.appendChild(element("td", "num", altitude));
+    const speed = plane.ground_speed_kt ?? plane.airspeed_kt;
+    const speedCell = element("td", "num", fmtKnots(speed));
+    if (plane.ground_speed_kt == null && plane.airspeed_kt != null) {
+      speedCell.title = plane.airspeed_true ? "true airspeed" : "indicated airspeed";
+      speedCell.textContent += plane.airspeed_true ? " TAS" : " IAS";
+    }
+    row.appendChild(speedCell);
+    row.appendChild(element("td", "num", fmtDegrees(plane.track_deg ?? plane.heading_deg)));
+    row.appendChild(element("td", "num", plane.vertical_rate_fpm == null ? "—" : `${plane.vertical_rate_fpm > 0 ? "+" : ""}${fmtNum(plane.vertical_rate_fpm)}`));
+    const position = element("td");
+    if (plane.latitude != null && plane.longitude != null) {
+      const implausible = plane.position_quality === "implausible";
+      if (implausible) bad += 1;
+      const text = `${plane.latitude.toFixed(4)}, ${plane.longitude.toFixed(4)}`;
+      position.appendChild(element("span", implausible ? "bad-value" : "", text));
+      const age = plane.position_at ? now - plane.position_at : 0;
+      const note = `${plane.position_quality || "?"}${age > 60 ? `, ${fmtDuration(age)} old` : ""}`;
+      position.appendChild(element("span", implausible ? "bad-value" : "muted", ` (${note})`));
+      if (implausible) position.title = "decoded far from the receiver or after an impossible jump";
+    } else {
+      position.appendChild(element("span", "muted", "no position yet"));
+    }
+    row.appendChild(position);
+    row.appendChild(element("td", "num", fmtNum(plane.messages)));
+    row.appendChild(element("td", "num", plane.last_rssi == null ? "—" : `${plane.last_rssi} dBm`));
+    row.appendChild(element("td", "", gatewayLabel(plane.last_gateway)));
+    const seen = element("td", "", fmtAgo(plane.last_seen));
+    seen.title = fmtTime(plane.last_seen);
+    row.appendChild(seen);
+    body.appendChild(row);
+  }
+  if (!shown.length) {
+    const row = document.createElement("tr");
+    const cell = element("td", "muted", aircraft.length ? "No aircraft match the search." : "No aircraft heard in this time. Is an OxiMesh node in SETADSB ON mode?");
+    cell.colSpan = 12;
+    row.appendChild(cell);
+    body.appendChild(row);
+  }
+  $("aircraft-count").textContent = `${shown.length} of ${aircraft.length} aircraft`;
+  const badLabel = $("aircraft-bad");
+  badLabel.hidden = !bad;
+  badLabel.textContent = `${bad} with an implausible position`;
+}
+
+function renderAdsbFrames(frames) {
+  const icao = state.aircraftIcao;
+  $("aircraft-frames-title").textContent = icao ? `Latest frames of ${icao}` : "Latest frames";
+  $("aircraft-frames-all").hidden = !icao;
+  const body = $("aircraft-frames");
+  body.innerHTML = "";
+  for (const frame of frames) {
+    const row = document.createElement("tr");
+    const seconds = frame.received_ms / 1000;
+    const time = element("td", "", `${fmtClock(seconds)}.${String(frame.received_ms % 1000).padStart(3, "0")}`);
+    time.title = fmtTime(seconds);
+    row.appendChild(time);
+    row.appendChild(element("td", "", gatewayLabel(frame.gateway) + (frame.source === "mqtt" ? " (MQTT)" : "")));
+    row.appendChild(element("td", "num", frame.rssi == null ? "—" : `${frame.rssi} dBm`));
+    const bad = ADSB_BAD_STATUS.has(frame.status);
+    row.appendChild(element("td", bad ? "bad-value" : frame.status === "ok" ? "" : "muted", frame.status));
+    row.appendChild(element("td", bad ? "bad-value" : "", frame.summary));
+    row.appendChild(element("td", "mono", frame.hex));
+    body.appendChild(row);
+  }
+  if (!frames.length) {
+    const row = document.createElement("tr");
+    const cell = element("td", "muted", "No ADS-B frames stored.");
+    cell.colSpan = 6;
+    row.appendChild(cell);
+    body.appendChild(row);
+  }
 }
 
 function showStatsFamily() {
@@ -2045,7 +3003,7 @@ function fillChannelSelect(select, current, channels) {
 }
 
 async function loadChannels(run) {
-  const channels = await fetchJson(run, "/api/channels");
+  const channels = await fetchJsonMaxAge(run, "/api/channels", FILTER_MAX_AGE_MS);
   fillChannelSelect(
     $("chat-channel"),
     state.channel,
@@ -2234,6 +3192,43 @@ function renderPacketHead(family) {
   });
 }
 
+/** How many packets to fetch for these filters: back to one page when they change. */
+function packetLimitFor(key) {
+  if (state.packetLimitKey !== key) {
+    state.packetLimitKey = key;
+    state.packetLimit = PACKET_PAGE;
+  }
+  return state.packetLimit;
+}
+
+/** "Load more" under the packet list while the server may hold older ones. */
+function appendPacketMore(count) {
+  const limit = state.packetLimit;
+  if (count < limit || limit >= PACKET_MAX) return;
+  const body = $("packets-body");
+  const row = element("tr", "list-more");
+  const cell = element("td", "");
+  cell.colSpan = body.closest("table").querySelectorAll("thead th").length || 1;
+  cell.appendChild(element("span", "muted", `Showing the newest ${fmtNum(count)}. `));
+  const more = element("button", "button", `Load ${fmtNum(Math.min(PACKET_PAGE, PACKET_MAX - limit))} more`);
+  more.type = "button";
+  more.addEventListener("click", () => {
+    state.packetLimit = Math.min(PACKET_MAX, limit + PACKET_PAGE);
+    refreshActive(true);
+  });
+  cell.appendChild(more);
+  const all = element("button", "button", `Load the newest ${PACKET_MAX}`);
+  all.type = "button";
+  all.title = "Draws every row: slower to show and to refresh";
+  all.addEventListener("click", () => {
+    state.packetLimit = PACKET_MAX;
+    refreshActive(true);
+  });
+  cell.appendChild(all);
+  row.appendChild(cell);
+  body.appendChild(row);
+}
+
 async function loadPackets(run) {
   const family = state.packetFamily;
   const isMeshtastic = family === "mt";
@@ -2245,7 +3240,7 @@ async function loadPackets(run) {
 
   if (!isMeshtastic) {
     const kind = family === "mc" ? 1 : 2;
-    const options = await fetchJson(run, `/api/raw-filters?kind=${kind}`);
+    const options = await fetchJsonMaxAge(run, `/api/raw-filters?kind=${kind}`, FILTER_MAX_AGE_MS);
     const meshCore = family === "mc";
     fillFilterSelect($("jraw-payload"), state.jrawPayload, meshCore ? "All payload types" : "All contexts", options.payloads);
     fillFilterSelect($("jraw-route"), state.jrawRoute, meshCore ? "All routes" : "All packet types", options.routes);
@@ -2259,7 +3254,7 @@ async function loadPackets(run) {
     );
     fillFilterSelect($("jraw-hash-size"), state.jrawHashSize, "Any path hash size", options.hash_sizes || []);
 
-    const params = new URLSearchParams({ kind: String(kind), limit: "500" });
+    const params = new URLSearchParams({ kind: String(kind) });
     if (state.jrawPayload) params.set("payload", state.jrawPayload);
     if (state.jrawRoute) params.set("route", state.jrawRoute);
     if (meshCore && state.jrawChannel) params.set("channel", state.jrawChannel);
@@ -2267,32 +3262,36 @@ async function loadPackets(run) {
     if (meshCore && state.jrawRegion) params.set("region", state.jrawRegion);
     if (meshCore && state.jrawHashSize) params.set("hash_size", state.jrawHashSize);
     if (state.jrawSearch.trim()) params.set("q", state.jrawSearch.trim());
-    const filtered = [...params.keys()].length > 2;
+    const filtered = [...params.keys()].length > 1;
     // MeshCore: one row per packet, its copies listed as receptions.
     if (meshCore) params.set("group", "true");
+    params.set("limit", String(packetLimitFor(`${family}|${params}`)));
     const frames = await fetchJson(run, `/api/raw?${params}`);
     renderIfChanged("packets", frames, `${family}|${params}|${state.nodeNamesVersion}`, () => {
       renderPacketHead(family);
       renderJrawPackets(frames, family, filtered);
+      appendPacketMore(frames.length);
     });
     return;
   }
 
   await loadChannels(run);
-  const filters = await fetchJson(run, "/api/packet-filters");
+  const filters = await fetchJsonMaxAge(run, "/api/packet-filters", FILTER_MAX_AGE_MS);
   fillFilterSelect($("packet-protocol"), state.packetProtocol, "All protocols", filters.portnums);
   fillFilterSelect($("packet-gateway"), state.packetGateway, "All gateways", filters.gateways);
 
-  const params = new URLSearchParams({ limit: "500" });
+  const params = new URLSearchParams();
   if (state.packetProtocol) params.set("portnum", state.packetProtocol);
   if (state.packetChannel) params.set("channel", state.packetChannel);
   if (state.packetGateway) params.set("gateway", state.packetGateway);
   if (state.packetSource) params.set("source", state.packetSource);
   if (state.packetDecrypted) params.set("decrypted", state.packetDecrypted);
+  params.set("limit", String(packetLimitFor(`mt|${params}`)));
   const packets = await fetchJson(run, `/api/packets?${params}`);
   renderIfChanged("packets", packets, `mt|${params}|${state.nodeNamesVersion}`, () => {
     renderPacketHead("mt");
     renderPackets(packets);
+    appendPacketMore(packets.length);
   });
 }
 
@@ -2377,9 +3376,9 @@ function renderJrawPackets(frames, family, filtered) {
   body.innerHTML = "";
   if (family === "mc") {
     const copies = frames.reduce((sum, frame) => sum + (frame.reception_count || 1), 0);
-    $("packet-count").textContent = `${frames.length} packets · ${copies} copies heard${frames.length >= 500 ? " (newest 500 packets)" : ""}`;
+    $("packet-count").textContent = `${frames.length} packets · ${copies} copies heard${frames.length >= state.packetLimit ? ` (newest ${state.packetLimit})` : ""}`;
   } else {
-    $("packet-count").textContent = `${frames.length} shown${frames.length >= 500 ? " (newest 500)" : ""}`;
+    $("packet-count").textContent = `${frames.length} shown${frames.length >= state.packetLimit ? ` (newest ${state.packetLimit})` : ""}`;
   }
   if (!frames.length) {
     const row = document.createElement("tr");
@@ -2458,6 +3457,112 @@ function jrawContents(frame) {
   return "—";
 }
 
+/**
+ * One line per gateway that heard a Meshtastic packet: its first copy's
+ * signal, hops and relay, and how many copies it heard. Loaded on demand.
+ */
+function packetGatewayRows(receptions) {
+  const byGateway = new Map();
+  // Oldest copy first, so each gateway keeps the first one it heard.
+  for (const copy of [...receptions].sort((a, b) => a.id - b.id)) {
+    const key = `${copy.source}|${copy.receiver}`;
+    const known = byGateway.get(key);
+    if (known) known.copies += 1;
+    else byGateway.set(key, { ...copy, copies: 1 });
+  }
+  return [...byGateway.values()];
+}
+
+function renderPacketGateways(container, packet, receptions) {
+  container.replaceChildren();
+  const rows = packetGatewayRows(receptions);
+  if (!rows.length) {
+    container.appendChild(empty("No reception records for this packet."));
+    return;
+  }
+  const first = Math.min(...rows.map((row) => Number(row.received_at)));
+  const table = element("table", "detail-table");
+  const head = document.createElement("tr");
+  for (const [label, className] of [["Gateway", ""], ["Source", ""], ["First heard", ""], ["SNR", "num"], ["RSSI", "num"], ["Δf", "num"], ["CR", "num"], ["SF", ""], ["Hops", ""], ["Relay", ""], ["Copies", "num"]]) {
+    head.appendChild(element("th", className, label));
+  }
+  const thead = document.createElement("thead");
+  thead.appendChild(head);
+  table.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  for (const copy of rows) {
+    const line = document.createElement("tr");
+    const gateway = element("td", "", gatewayLabel(copy.receiver));
+    gateway.title = copy.receiver;
+    line.appendChild(gateway);
+    line.appendChild(element("td", "muted", copy.source === "mqtt" ? "MQTT" : copy.source === "client" ? "Client" : "LoRa"));
+    const after = Number(copy.received_at) - first;
+    const heard = clockElement("td", "clock-time", copy.received_at);
+    if (after > 0) heard.appendChild(element("span", "muted", ` +${fmtDuration(after)}`));
+    line.appendChild(heard);
+    line.appendChild(element("td", `num ${snrQuality(copy.rx_snr)}`.trim(), fmtSnr(copy.rx_snr)));
+    line.appendChild(element("td", "num", fmtRssi(copy.rx_rssi)));
+    for (const td of rxDiagnosticsCells(copy)) line.appendChild(td);
+    const hops = hopsInfo(copy.hop_start, copy.hop_limit);
+    if (nodeNumFromId(copy.receiver) === Number(packet.from_num)) {
+      // Sent by this gateway itself, reported with hop_start 0: not a reception.
+      const own = element("td", "muted", "own packet");
+      own.title = `hop_start ${copy.hop_start ?? "—"}, hop_limit ${copy.hop_limit ?? "—"}`;
+      line.appendChild(own);
+    } else {
+      line.appendChild(hops ? hopsElement("td", "", hops) : element("td", "muted", "?"));
+    }
+    const relay = matrixRelay(copy);
+    const relayCell = element("td", relay && relay.unknown ? "mono" : "", relay ? relay.text : "—");
+    if (relay) relayCell.title = relay.title;
+    line.appendChild(relayCell);
+    line.appendChild(element("td", "num", copy.copies > 1 ? `×${copy.copies}` : "1"));
+    tbody.appendChild(line);
+  }
+  table.appendChild(tbody);
+  container.appendChild(table);
+}
+
+/** The gateways that heard a packet; with more than one, opens a per-gateway table. */
+function packetGatewaysCell(packet, row) {
+  const names = gatewayLabels(packet.gateways) || (packet.via_mqtt ? "MQTT" : "—");
+  const gateways = Number(packet.gateway_count || 0);
+  const copies = Number(packet.reception_count || 0);
+  const cell = element("td", "heard");
+  if (gateways <= 1 || !(packet.packet_id > 0)) {
+    cell.appendChild(textNode(names));
+    return cell;
+  }
+  const details = document.createElement("details");
+  details.className = "heard-toggle";
+  const summary = element("summary", "", `${gateways} gateways${copies > gateways ? ` · ${copies}×` : ""}`);
+  summary.title = `${names}\nopen for each gateway's SNR, RSSI, hops and relay`;
+  details.appendChild(summary);
+  cell.appendChild(details);
+  let extra = null;
+  details.addEventListener("toggle", async () => {
+    if (!details.open) {
+      if (extra) extra.remove();
+      extra = null;
+      return;
+    }
+    if (extra) return;
+    extra = element("tr", "reception-row");
+    const td = element("td");
+    td.colSpan = row.children.length;
+    td.appendChild(empty("loading…"));
+    extra.appendChild(td);
+    row.after(extra);
+    try {
+      const query = `from_num=${encodeURIComponent(packet.from_num)}&packet_id=${encodeURIComponent(packet.packet_id)}`;
+      renderPacketGateways(td, packet, await getJson(`/api/receptions?${query}`));
+    } catch (error) {
+      td.replaceChildren(empty(`could not load receptions: ${error.message}`));
+    }
+  });
+  return cell;
+}
+
 function renderPackets(packets) {
   const body = $("packets-body");
   body.innerHTML = "";
@@ -2484,9 +3589,7 @@ function renderPackets(packets) {
     contents.title = packet.contents || "";
     row.appendChild(contents);
     row.appendChild(element("td", "", channelLabel(packet.channel, packet.channel_name)));
-    row.appendChild(
-      element("td", "", gatewayLabels(packet.gateways) || (packet.via_mqtt ? "MQTT" : "—")),
-    );
+    row.appendChild(packetGatewaysCell(packet, row));
     row.appendChild(element("td", "num", fmtBytes(packet.bytes)));
     row.appendChild(element("td", "num", fmtSnr(packet.rx_snr)));
     row.appendChild(element("td", "num", fmtRssi(packet.rx_rssi)));
@@ -2643,6 +3746,12 @@ function renderNodes() {
 
   $("nodes-count").textContent = `${nodes.length} / ${state.nodes.length} nodes`;
   updateNodeSortHeaders();
+  // New filters start from the first page again.
+  const showKey = `mt|${search}|${state.nodeRole}|${state.nodeVia}|${state.nodeHardware}|${state.nodeChannel}`;
+  if (state.nodeShowKey !== showKey) {
+    state.nodeShowKey = showKey;
+    state.nodeShow = LIST_PAGE;
+  }
   if (!nodes.length) {
     const row = document.createElement("tr");
     const cell = element("td", "muted", state.nodes.length ? "No matching nodes." : "No nodes heard yet.");
@@ -2652,7 +3761,8 @@ function renderNodes() {
     return;
   }
 
-  for (const node of nodes) {
+  const rows = document.createDocumentFragment();
+  for (const node of nodes.slice(0, state.nodeShow)) {
     const row = document.createElement("tr");
     row.dataset.num = String(node.num);
     row.tabIndex = 0;
@@ -2685,9 +3795,19 @@ function renderNodes() {
     row.appendChild(
       element("td", "", gatewayLabels(node.gateways) || (node.via_mqtt ? "MQTT" : "LoRa")),
     );
-    body.appendChild(row);
-    if (focusedNum !== undefined && row.dataset.num === focusedNum) row.focus({ preventScroll: true });
+    rows.appendChild(row);
   }
+  if (nodes.length > state.nodeShow) {
+    rows.appendChild(listMoreRow(state.nodeShow, nodes.length, 12, "nodes", () => {
+      state.nodeShow += LIST_PAGE;
+      renderNodes();
+    }, () => {
+      state.nodeShow = Infinity;
+      renderNodes();
+    }));
+  }
+  body.appendChild(rows);
+  if (focusedNum !== undefined) body.querySelector(`tr[data-num="${CSS.escape(focusedNum)}"]`)?.focus({ preventScroll: true });
 }
 
 const NODE_MT_FILTER_IDS = [
@@ -2766,6 +3886,11 @@ function renderJrawNodes() {
   const body = $("nodes-jraw-body");
   body.innerHTML = "";
   $("nodes-count").textContent = `${nodes.length} nodes`;
+  const showKey = `jraw|${state.nodeFamily}`;
+  if (state.nodeShowKey !== showKey) {
+    state.nodeShowKey = showKey;
+    state.nodeShow = LIST_PAGE;
+  }
   if (!nodes.length) {
     const row = document.createElement("tr");
     const cell = element("td", "muted", "No nodes heard yet.");
@@ -2775,7 +3900,8 @@ function renderJrawNodes() {
     return;
   }
 
-  for (const node of nodes) {
+  const rows = document.createDocumentFragment();
+  for (const node of nodes.slice(0, state.nodeShow)) {
     const row = document.createElement("tr");
     // Advertised MeshCore nodes are keyed by their full public key.
     const shortHash = node.node_hash.length > 16 ? `${node.node_hash.slice(0, 8)}…` : node.node_hash;
@@ -2793,8 +3919,18 @@ function renderJrawNodes() {
     position.appendChild(degreesPositionContent(node.latitude, node.longitude));
     row.appendChild(position);
     row.appendChild(element("td", "mono", node.public_key ? `${node.public_key.slice(0, 16)}…` : "—"));
-    body.appendChild(row);
+    rows.appendChild(row);
   }
+  if (nodes.length > state.nodeShow) {
+    rows.appendChild(listMoreRow(state.nodeShow, nodes.length, 10, "nodes", () => {
+      state.nodeShow += LIST_PAGE;
+      renderJrawNodes();
+    }, () => {
+      state.nodeShow = Infinity;
+      renderJrawNodes();
+    }));
+  }
+  body.appendChild(rows);
 }
 
 async function loadUiConfig(run) {
@@ -2846,7 +3982,7 @@ const MC_TYPE_GROUPS = [
 ];
 /** Meshtastic roles that forward packets: Router, Router client, Repeater, Router late. */
 const MT_FORWARDING_ROLES = [2, 3, 4, 11];
-const mapView = { map: null, markers: null, entries: new Map(), fitted: false };
+const mapView = { map: null, markers: null, aircraft: null, entries: new Map(), fitted: false };
 
 function mtRoleGroup(role) {
   if (role == null) return MT_ROLE_GROUPS[MT_ROLE_GROUPS.length - 1];
@@ -3144,6 +4280,7 @@ function renderMap(entries) {
       $("map-note").textContent = "No tile source configured (web.map_tile_url): markers only.";
     }
     mapView.markers = L.layerGroup().addTo(mapView.map);
+    mapView.aircraft = L.layerGroup().addTo(mapView.map);
   }
   mapView.markers.clearLayers();
   mapView.entries = new Map(entries.map((entry) => [entry.key, entry]));
@@ -3164,12 +4301,75 @@ function renderMap(entries) {
   if (!mapView.fitted) fitMap();
 }
 
+/** Aircraft heard in this window are drawn on the map. */
+const MAP_AIRCRAFT_AGE = 900;
+
+/** Fixed colours: they sit on light map tiles in both themes. */
+function aircraftColor(plane) {
+  if (plane.position_quality === "implausible") return "#d20f39";
+  if (plane.on_ground) return "#6c6f85";
+  return "#fe640b";
+}
+
+const PLANE_PATH = "M12 1.5 13.6 8.6 21.5 13v2.1l-7.9-2.4-.5 6.1 2.6 2v1.6L12 21.3l-3.8 1.1v-1.6l2.6-2-.5-6.1-7.9 2.4V13l7.9-4.4Z";
+
+function renderMapAircraft(aircraft) {
+  const L = window.L;
+  if (!mapView.map) return;
+  mapView.aircraft.clearLayers();
+  for (const plane of aircraft) {
+    if (plane.latitude == null || plane.longitude == null) continue;
+    const bad = plane.position_quality === "implausible";
+    const points = plane.trail.filter((point) => point[4] !== "implausible").map((point) => [point[0], point[1]]);
+    if (points.length > 1) {
+      L.polyline(points, { color: aircraftColor(plane), weight: 3, opacity: 0.75, interactive: false }).addTo(mapView.aircraft);
+    }
+    const angle = plane.track_deg ?? plane.heading_deg;
+    const label = clean(plane.callsign || plane.icao).replace(/[&<>"]/g, "");
+    const shape = angle == null
+      ? `<circle cx="12" cy="12" r="6" fill="${aircraftColor(plane)}" stroke="#11111b" stroke-width="1.5"/>`
+      : `<path d="${PLANE_PATH}" fill="${aircraftColor(plane)}" stroke="#11111b" stroke-width="1.2" stroke-linejoin="round"/>`;
+    const icon = L.divIcon({
+      className: "aircraft-icon",
+      html: `<svg viewBox="0 0 24 24" width="26" height="26" style="transform:rotate(${angle ?? 0}deg)">${shape}</svg>` +
+        `<span class="aircraft-label${bad ? " bad" : ""}">${label}</span>`,
+      iconSize: [26, 26],
+      iconAnchor: [13, 13],
+    });
+    const marker = L.marker([plane.latitude, plane.longitude], { icon, keyboard: false });
+    const name = plane.callsign || plane.icao;
+    const altitude = plane.on_ground ? "on the ground" : fmtFeet(plane.altitude_ft);
+    marker.bindTooltip(clean(`${name} · ${altitude}${bad ? " · implausible position" : ""}`));
+    marker.bindPopup(() => {
+      const box = element("div", "map-popup");
+      box.appendChild(element("b", "", name));
+      for (const [label, value] of [
+        ["ICAO", plane.icao],
+        ["Squawk", plane.squawk || "—"],
+        ["Altitude", altitude],
+        ["Speed", fmtKnots(plane.ground_speed_kt ?? plane.airspeed_kt)],
+        ["Track", fmtDegrees(plane.track_deg ?? plane.heading_deg)],
+        ["Position", `${plane.position_quality || "?"}, ${fmtAgo(plane.position_at)}`],
+        ["Receiver", gatewayLabel(plane.last_gateway)],
+      ]) {
+        const emergency = label === "Squawk" && (EMERGENCY_SQUAWKS.has(plane.squawk) || (plane.emergency ?? 0) > 0);
+        const red = (label === "Position" && bad) || emergency;
+        const line = element("div", red ? "bad-value" : "", `${label}: ${value}`);
+        box.appendChild(line);
+      }
+      return box;
+    });
+    marker.addTo(mapView.aircraft);
+  }
+}
+
 async function loadMap(run) {
   await loadUiConfig(run);
   await loadLeaflet();
-  const [nodes, meshCoreNodes] = await Promise.all([
+  const [nodes, meshCoreNodes, aircraft] = await Promise.all([
     state.mapMeshtastic ? fetchJson(run, "/api/nodes") : [],
     state.mapMeshCore ? fetchJson(run, "/api/jraw-nodes?kind=1&limit=2000") : [],
+    state.mapAircraft ? fetchJson(run, `/api/adsb/aircraft?max_age=${MAP_AIRCRAFT_AGE}`) : [],
   ]);
   if (nodes.length) setNodeNames(nodes);
   const { placed, invalid, without, jenCore } = mapEntries(nodes, meshCoreNodes);
@@ -3178,10 +4378,13 @@ async function loadMap(run) {
   const shape = placed.map((entry) => [entry.key, entry.lat, entry.lon, entry.name, entry.type ?? null, entry.role ?? null]);
   const rebuilt = renderIfChanged("map", shape, "", () => renderMap(placed));
   if (!rebuilt) mapView.entries = new Map(placed.map((entry) => [entry.key, entry]));
+  renderIfChanged("map-aircraft", aircraft, "", () => renderMapAircraft(aircraft));
   mapView.map.invalidateSize();
 
+  const planes = aircraft.filter((plane) => plane.latitude != null).length;
   $("map-count").textContent = `${placed.length} on the map · ${without} without a position` +
-    (jenCore ? ` · ${jenCore} JenCore (JC) contacts left out` : "");
+    (jenCore ? ` · ${jenCore} JenCore (JC) contacts left out` : "") +
+    (state.mapAircraft ? ` · ${planes} aircraft (last ${MAP_AIRCRAFT_AGE / 60} min)` : "");
   const bad = $("map-invalid");
   bad.hidden = !invalid.length;
   bad.textContent = `${invalid.length} with an invalid position`;
@@ -3639,7 +4842,7 @@ function showReceptionsView() {
   const matrix = state.receptionsView === "matrix";
   $("receptions-list").hidden = matrix;
   $("receptions-matrix").hidden = !matrix;
-  for (const id of ["matrix-limit", "matrix-mqtt-toggle", "matrix-diag-toggle"]) $(id).hidden = !matrix;
+  for (const id of ["matrix-limit", "matrix-networks", "matrix-mqtt-toggle", "matrix-diag-toggle"]) $(id).hidden = !matrix;
   for (const button of document.querySelectorAll("#receptions-view button")) {
     const active = button.dataset.view === state.receptionsView;
     button.classList.toggle("active", active);
@@ -3663,7 +4866,9 @@ function matrixCellTitle(cell, packet) {
   lines.push(`SNR ${fmtSnr(cell.rx_snr)} · RSSI ${fmtRssi(cell.rx_rssi)}`);
   const hops = hopsInfo(cell.hop_start, cell.hop_limit);
   if (hops) lines.push(`hops used/start ${hops.text}${hops.bad ? ` (${hops.title})` : ""}`);
-  if (cell.relay_node) lines.push(`last relay ${relayId(cell.relay_node)}`);
+  else if (cell.hops != null) lines.push(`hops ${cell.hops}`);
+  const relay = matrixRelay(cell);
+  if (relay) lines.push(relay.title);
   if (cell.rx_frequency_error != null) lines.push(`Δf ${Math.round(Number(cell.rx_frequency_error))} Hz`);
   if (cell.rx_coding_rate != null) lines.push(`CR 4/${Number(cell.rx_coding_rate) + 4}`);
   const sf = sfTierInfo(cell.rx_sf_tier);
@@ -3687,16 +4892,52 @@ function matrixOwnCell(cell, packet) {
   return td;
 }
 
+/**
+ * Who handed a copy to the receiver: the last byte of the Meshtastic relay
+ * (that is all the packet carries; the tooltip lists known nodes ending in
+ * it), or the last MeshCore repeater. Null when the copy does not say.
+ */
+function matrixRelay(cell) {
+  if (cell.last_hop) {
+    const node = cell.last_hop.node;
+    const name = node.candidates === 1 && node.names.length ? node.names[0] : null;
+    if (cell.last_hop.via === "sender") {
+      return { text: "direct", title: `heard straight from the sender (${node.hash}), no repeater in between`, unknown: false };
+    }
+    const guesses = node.candidates > 1 ? ` (${node.candidates} candidates: ${node.names.join(", ")})` : node.candidates === 0 ? " (no known repeater)" : "";
+    return { text: name || node.hash, title: `last repeater ${node.hash}${name ? ` · ${name}` : guesses}`, unknown: !name };
+  }
+  const byte = relayId(cell.relay_node);
+  if (!byte) {
+    // A copy that hopped was handed over by some relay; the receiver just
+    // did not report which (some firmware never fills relay_node).
+    const hopped = cell.hop_start != null && cell.hop_limit != null && Number(cell.hop_start) > Number(cell.hop_limit);
+    return hopped
+      ? { text: "?", title: `relay unknown: the copy had hopped, but the receiver reported no relay node (relay_node 0)`, unknown: true }
+      : null;
+  }
+  const last = Number(cell.relay_node) & 0xff;
+  const names = [];
+  for (const [num, name] of state.nodeNames) {
+    if ((num & 0xff) === last) names.push(name);
+  }
+  const hint = names.length === 0 ? "no known node ends in it" : names.length <= 4 ? `known nodes ending in it: ${names.join(", ")}` : `${names.length} known nodes end in it`;
+  return { text: byte, title: `relayed by ${byte} (last byte of the relay's node id; ${hint})`, unknown: true };
+}
+
 function matrixCell(cell, packet) {
-  if (nodeNumFromId(cell.receiver) === Number(packet.from_num)) return matrixOwnCell(cell, packet);
+  if (packet.network === "meshtastic" && nodeNumFromId(cell.receiver) === Number(packet.from_num)) return matrixOwnCell(cell, packet);
   const td = element("td", `matrix-cell ${snrQuality(cell.rx_snr)}`.trim());
   td.title = matrixCellTitle(cell, packet);
   td.appendChild(element("div", "", `${cell.rx_rssi == null ? "—" : cell.rx_rssi} · ${cell.rx_snr == null ? "—" : fmtOneDecimal(cell.rx_snr)}`));
   const second = element("div", "muted");
   const hops = hopsInfo(cell.hop_start, cell.hop_limit);
-  second.appendChild(hops ? hopsElement("span", "", hops, "hops ") : element("span", "", "hops ?"));
+  if (hops) second.appendChild(hopsElement("span", "", hops, "hops "));
+  else second.appendChild(element("span", "", cell.hops != null ? `hops ${cell.hops}` : "hops ?"));
   if (cell.copies > 1) second.appendChild(element("span", "", ` ×${cell.copies}`));
   td.appendChild(second);
+  const relay = matrixRelay(cell);
+  if (relay) td.appendChild(element("div", `matrix-relay${relay.unknown ? " muted" : ""}`, `↪ ${relay.text}`));
   if (state.matrixDiag) {
     const diagnostics = rxDiagnosticsElement(cell);
     if (diagnostics) {
@@ -3711,12 +4952,54 @@ function matrixCell(cell, packet) {
   return td;
 }
 
+const MATRIX_NETWORKS = {
+  meshtastic: { name: "Meshtastic", short: "MT" },
+  meshcore: { name: "MeshCore", short: "MC" },
+  reticulum: { name: "Reticulum", short: "RN" },
+};
+
+/** From, type and channel cells of one matrix row, for any network. */
+function matrixPacketCells(packet) {
+  if (packet.network === "meshtastic") {
+    const from = element("td", "matrix-fixed");
+    const link = element("a", "", traceNodeLabel(packet.from_num));
+    link.href = "#";
+    link.title = `${shortId(packet.from_num)} · packet ${packet.packet_id}`;
+    link.addEventListener("click", (event) => {
+      event.preventDefault();
+      openNodeDialog(packet.from_num);
+    });
+    from.appendChild(link);
+    const port = packet.portnum_name ? packet.portnum_name.replace(/_APP$/, "") : "Encrypted";
+    return [
+      from,
+      element("td", `matrix-fixed${packet.portnum_name ? "" : " muted"}`, port),
+      element("td", "matrix-fixed", channelLabel(packet.channel, packet.channel_name)),
+    ];
+  }
+  const from = element("td", `matrix-fixed${packet.from_label ? "" : " muted"}`, packet.from_label || "—");
+  from.title = `${MATRIX_NETWORKS[packet.network].name} packet${packet.packet_hash ? ` ${packet.packet_hash}` : ""}`;
+  const type = element("td", "matrix-fixed", packet.type_label || "unparsed");
+  let channel;
+  if (packet.network === "reticulum") {
+    channel = element("td", "matrix-fixed mono", packet.destination ? `→ ${packet.destination.slice(0, 8)}…` : "—");
+    if (packet.destination) channel.title = `destination ${packet.destination}`;
+  } else {
+    const label = packet.channel_label;
+    channel = element("td", `matrix-fixed${!label || /\(no key\)$/.test(label) ? " muted" : ""}`, label || "—");
+  }
+  return [from, type, channel];
+}
+
 function renderReceptionMatrix(matrix) {
   const table = $("matrix-table");
   table.replaceChildren();
   const packets = matrix.packets || [];
   const receivers = (matrix.receivers || []).filter((receiver) => state.matrixMqtt || receiver.source === "physical");
-  $("receptions-count").textContent = `${packets.length} packets · ${receivers.length} receivers`;
+  const networks = new Set(packets.map((packet) => packet.network));
+  const mixed = state.matrixNetworks.size > 1;
+  const perNetwork = [...networks].map((network) => `${packets.filter((packet) => packet.network === network).length} ${MATRIX_NETWORKS[network].name}`);
+  $("receptions-count").textContent = `${packets.length} packets${mixed && packets.length ? ` (${perNetwork.join(", ")})` : ""} · ${receivers.length} receivers`;
   if (!packets.length) {
     $("receptions-matrix").querySelector(".matrix-wrap").hidden = true;
     return;
@@ -3725,7 +5008,11 @@ function renderReceptionMatrix(matrix) {
 
   const head = element("thead");
   const headRow = element("tr");
-  for (const label of ["Heard", "From", "Port", "Channel"]) headRow.appendChild(element("th", "matrix-fixed", label));
+  const only = state.matrixNetworks.size === 1 ? [...state.matrixNetworks][0] : null;
+  const fixed = mixed
+    ? ["Heard", "Net", "From", "Type", "Channel"]
+    : ["Heard", "From", only === "meshtastic" ? "Port" : "Type", only === "reticulum" ? "Destination" : "Channel"];
+  for (const label of fixed) headRow.appendChild(element("th", "matrix-fixed", label));
   for (const receiver of receivers) {
     const th = element("th", `matrix-col ${receiver.source === "physical" ? "lora" : "mqtt"}`);
     th.title = `${receiver.receiver} via ${receiver.source}: heard ${receiver.packets} of these ${packets.length} packets`;
@@ -3740,19 +5027,13 @@ function renderReceptionMatrix(matrix) {
   for (const packet of packets) {
     const row = element("tr");
     row.appendChild(clockElement("td", "matrix-fixed", packet.received_at));
-    const from = element("td", "matrix-fixed");
-    const link = element("a", "", traceNodeLabel(packet.from_num));
-    link.href = "#";
-    link.title = `${shortId(packet.from_num)} · packet ${packet.packet_id}`;
-    link.addEventListener("click", (event) => {
-      event.preventDefault();
-      openNodeDialog(packet.from_num);
-    });
-    from.appendChild(link);
-    row.appendChild(from);
-    const port = packet.portnum_name ? packet.portnum_name.replace(/_APP$/, "") : "Encrypted";
-    row.appendChild(element("td", `matrix-fixed${packet.portnum_name ? "" : " muted"}`, port));
-    row.appendChild(element("td", "matrix-fixed", channelLabel(packet.channel, packet.channel_name)));
+    if (mixed) {
+      const net = MATRIX_NETWORKS[packet.network];
+      const badge = element("td", `matrix-fixed matrix-net ${packet.network}`, net.short);
+      badge.title = net.name;
+      row.appendChild(badge);
+    }
+    for (const td of matrixPacketCells(packet)) row.appendChild(td);
     const cells = new Map(packet.cells.map((cell) => [`${cell.source}|${cell.receiver}`, cell]));
     for (const receiver of receivers) {
       const cell = cells.get(`${receiver.source}|${receiver.receiver}`);
@@ -3767,11 +5048,19 @@ async function loadReceptions(run) {
   await loadNodeNames(run);
   showReceptionsView();
   if (state.receptionsView === "matrix") {
-    const matrix = await fetchJson(run, `/api/reception-matrix?limit=${encodeURIComponent(state.matrixLimit)}`);
+    if (!state.matrixNetworks.size) {
+      $("matrix-table").replaceChildren();
+      $("receptions-count").textContent = "tick at least one network";
+      renderSignatures.delete("reception-matrix");
+      renderedFrom.delete("reception-matrix");
+      return;
+    }
+    const networks = [...state.matrixNetworks].sort().join(",");
+    const matrix = await fetchJson(run, `/api/reception-matrix?limit=${encodeURIComponent(state.matrixLimit)}&networks=${networks}`);
     renderIfChanged(
       "reception-matrix",
       matrix,
-      `${state.nodeNamesVersion}|${state.matrixMqtt}|${state.matrixDiag}`,
+      `${state.nodeNamesVersion}|${state.matrixMqtt}|${state.matrixDiag}|${networks}`,
       () => renderReceptionMatrix(matrix),
     );
     return;
@@ -3790,6 +5079,8 @@ async function loadReceptions(run) {
  * render. Requests time out (FETCH_TIMEOUT_MS), so a run always ends.
  */
 let currentRun = null;
+/** Tab and time of the latest refresh run started (for SLOW_POLL_TABS). */
+const lastRefresh = { tab: "", at: 0 };
 
 function refreshActive(force = false) {
   if (currentRun) {
@@ -3799,6 +5090,8 @@ function refreshActive(force = false) {
   const controller = new AbortController();
   const run = { tab: state.tab, controller, signal: controller.signal, promise: null };
   currentRun = run;
+  lastRefresh.tab = run.tab;
+  lastRefresh.at = Date.now();
   run.promise = runRefresh(run, force).finally(() => {
     if (currentRun === run) currentRun = null;
   });
@@ -3830,6 +5123,7 @@ async function runRefresh(run, force) {
       renderStatus(status);
       if (tab === "stats") {
         renderIfChanged("stats", data.stats, "", () => renderStats(data.stats));
+        await loadBreakdown(run, "mt");
       } else {
         const channels = data.stats.channels;
         renderIfChanged("channels", channels, "", () => renderChannels(channels));
@@ -3841,12 +5135,15 @@ async function runRefresh(run, force) {
         // Body intentionally not refreshed.
       } else if (tab === "stats") {
         await loadJrawStats(run);
+        await loadBreakdown(run, state.statsFamily);
       } else if (tab === "chat") {
         await loadChat(run);
       } else if (tab === "nodes") {
         await loadNodes(run);
       } else if (tab === "map") {
         await loadMap(run);
+      } else if (tab === "aircraft") {
+        await loadAircraft(run);
       } else if (tab === "packets") {
         await loadPackets(run);
       } else if (tab === "raw") {
@@ -3963,9 +5260,22 @@ function bind() {
       refreshActive(true);
     });
   }
+  $("aircraft-max-age").addEventListener("change", (event) => {
+    state.aircraftMaxAge = event.target.value;
+    refreshActive(true);
+  });
+  $("aircraft-search").addEventListener("input", (event) => {
+    state.aircraftSearch = event.target.value;
+    refreshActive(true);
+  });
+  $("aircraft-frames-all").addEventListener("click", () => {
+    state.aircraftIcao = null;
+    refreshActive(true);
+  });
   for (const [id, key] of [
     ["map-meshtastic", "mapMeshtastic"],
     ["map-meshcore", "mapMeshCore"],
+    ["map-aircraft", "mapAircraft"],
   ]) {
     $(id).addEventListener("change", (event) => {
       state[key] = event.target.checked;
@@ -3990,6 +5300,13 @@ function bind() {
   ]) {
     $(id).addEventListener("change", (event) => {
       state[key] = event.target.checked;
+      refreshActive(true);
+    });
+  }
+  for (const box of document.querySelectorAll("#matrix-networks input[data-network]")) {
+    box.addEventListener("change", () => {
+      if (box.checked) state.matrixNetworks.add(box.dataset.network);
+      else state.matrixNetworks.delete(box.dataset.network);
       refreshActive(true);
     });
   }
@@ -4075,9 +5392,16 @@ function bind() {
   }
   updateNodeSortHeaders();
   $("node-dialog-close").addEventListener("click", () => $("node-dialog").close());
+  bindChartView();
   // No polling while the page is hidden; catch up as soon as it is shown again.
   setInterval(() => {
-    if (!document.hidden && $("auto-refresh").checked) refreshActive();
+    if (document.hidden || !$("auto-refresh").checked) return;
+    if (SLOW_POLL_TABS.has(state.tab) && lastRefresh.tab === state.tab && Date.now() - lastRefresh.at < SLOW_POLL_MS) {
+      // Big lists wait; the status header still updates.
+      if (!currentRun) getJson("/api/status").then(renderStatus).catch(() => {});
+      return;
+    }
+    refreshActive();
   }, POLL_INTERVAL_MS);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && $("auto-refresh").checked) refreshActive();

@@ -5,16 +5,18 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use meshtastic::protobufs as pb;
+use meshtastic::Message;
 use muxtastic_core::config::Config;
 use muxtastic_core::nexus::NexusDiagnostics;
 use muxtastic_core::protocol::encode_frame;
 use muxtastic_core::raw_tunnel::{AssemblerResult, RawTunnelAssembler, RawTunnelFrame};
 use muxtastic_core::router::Cidr;
 use muxtastic_core::state::StateCache;
+use muxtastic_core::xmodem::XmodemLock;
 use muxtastic_web::Database;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 pub type PhysicalWriter = Box<dyn AsyncWrite + Unpin + Send>;
 
@@ -26,10 +28,19 @@ pub const PHYSICAL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// `exclude_client` lets a client-originated echo skip the client that sent it,
 /// so apps do not receive their own outgoing packet a second time.
+/// `only_client` sends the frame to one client (XModem replies).
 #[derive(Clone, Debug)]
 pub struct ClientFrame {
     pub payload: Arc<[u8]>,
     pub exclude_client: Option<u64>,
+    pub only_client: Option<u64>,
+}
+
+impl ClientFrame {
+    /// Whether client `id` should receive this frame.
+    pub fn is_for(&self, id: u64) -> bool {
+        self.exclude_client != Some(id) && self.only_client.is_none_or(|only| only == id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +93,8 @@ pub struct AppState {
     pub shutdown: watch::Sender<bool>,
     mqtt_bridge: OnceLock<Weak<crate::mqtt::MqttBridge>>,
     raw_tunnel: StdMutex<RawTunnelAssembler>,
+    /// Which client runs the XModem file transfer with the node.
+    pub xmodem: StdMutex<XmodemLock>,
     started: Instant,
     database: OnceLock<Arc<Database>>,
 }
@@ -142,6 +155,7 @@ impl AppState {
             shutdown,
             mqtt_bridge: OnceLock::new(),
             raw_tunnel: StdMutex::new(RawTunnelAssembler::new()),
+            xmodem: StdMutex::new(XmodemLock::new()),
             started: Instant::now(),
             database: OnceLock::new(),
         });
@@ -215,6 +229,16 @@ impl AppState {
     }
 
     pub fn client_disconnected(&self, id: u64) {
+        let abandoned = self
+            .xmodem
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .client_gone(id);
+        if abandoned {
+            // The firmware would stay in the transfer; end it there too.
+            info!(client = id, "cancelling the XModem transfer of a client that left");
+            self.queue_to_node(muxtastic_core::xmodem::cancel_to_node().encode_to_vec());
+        }
         self.clients
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -342,6 +366,16 @@ impl AppState {
         let _ = self.broadcast.send(ClientFrame {
             payload: payload.into(),
             exclude_client: None,
+            only_client: None,
+        });
+    }
+
+    /// Send one unframed `FromRadio` message to a single client.
+    pub fn send_to_one_client(&self, payload: Vec<u8>, client_id: u64) {
+        let _ = self.broadcast.send(ClientFrame {
+            payload: payload.into(),
+            exclude_client: None,
+            only_client: Some(client_id),
         });
     }
 
@@ -353,6 +387,7 @@ impl AppState {
         let _ = self.broadcast.send(ClientFrame {
             payload: payload.into(),
             exclude_client: Some(client_id),
+            only_client: None,
         });
     }
 }

@@ -94,6 +94,7 @@ pub fn build_replay(input: &ReplayInput<'_>) -> Vec<pb::FromRadio> {
             if mode == ReplayMode::Full {
                 builder.send_known_nodes();
             }
+            builder.send_files();
             builder.send_config_complete();
         }
     }
@@ -226,6 +227,13 @@ impl<'a> Builder<'a> {
                 continue;
             }
             self.push_variant(from_radio::PayloadVariant::NodeInfo(node.clone()));
+        }
+    }
+
+    /// The physical node's file list, last before the end like the firmware.
+    fn send_files(&mut self) {
+        for file in &self.input.cache.files {
+            self.push_variant(from_radio::PayloadVariant::FileInfo(file.clone()));
         }
     }
 
@@ -435,6 +443,7 @@ mod tests {
                 from_radio::PayloadVariant::Config(_) => "config",
                 from_radio::PayloadVariant::ModuleConfig(_) => "module_config",
                 from_radio::PayloadVariant::ConfigCompleteId(_) => "config_complete",
+                from_radio::PayloadVariant::FileInfo(_) => "file_info",
                 _ => "other",
             })
             .collect()
@@ -523,5 +532,39 @@ mod tests {
             variants(&messages),
             vec!["node_info", "node_info", "config_complete"]
         );
+    }
+
+    #[test]
+    fn the_file_list_comes_last_except_in_a_node_db_replay() {
+        let mut cache = sampled_cache();
+        cache.files = vec![
+            pb::FileInfo {
+                file_name: "/prefs/config.proto".into(),
+                size_bytes: 120,
+            },
+            pb::FileInfo {
+                file_name: "/static/hello.txt".into(),
+                size_bytes: 5,
+            },
+        ];
+        let config = Config::default();
+        let replay = |config_id| {
+            build_replay(&ReplayInput {
+                cache: &cache,
+                config: &config,
+                node_num: cache.my_node_num,
+                config_id,
+            })
+        };
+
+        for config_id in [1234, NONCE_CONFIG_ONLY] {
+            let messages = replay(config_id);
+            let kinds = variants(&messages);
+            assert_eq!(
+                kinds[kinds.len() - 3..],
+                ["file_info", "file_info", "config_complete"]
+            );
+        }
+        assert!(!variants(&replay(NONCE_DB_ONLY)).contains(&"file_info"));
     }
 }

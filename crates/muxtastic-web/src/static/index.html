@@ -28,6 +28,7 @@
     <button data-tab="chat" aria-selected="false" role="tab" aria-controls="tab-chat">Chat</button>
     <button data-tab="nodes" aria-selected="false" role="tab" aria-controls="tab-nodes">Nodes</button>
     <button data-tab="map" aria-selected="false" role="tab" aria-controls="tab-map">Map</button>
+    <button data-tab="aircraft" aria-selected="false" role="tab" aria-controls="tab-aircraft">Aircraft</button>
     <button data-tab="packets" aria-selected="false" role="tab" aria-controls="tab-packets">Packets</button>
     <button data-tab="channels" aria-selected="false" role="tab" aria-controls="tab-channels">Channels</button>
     <button data-tab="raw" aria-selected="false" role="tab" aria-controls="tab-raw">Raw feeds</button>
@@ -42,29 +43,21 @@
         <button type="button" data-family="mt" class="active" role="tab" aria-selected="true">Meshtastic</button>
         <button type="button" data-family="mc" role="tab" aria-selected="false">MeshCore</button>
         <button type="button" data-family="rnode" role="tab" aria-selected="false">Reticulum</button>
+        <button type="button" data-family="adsb" role="tab" aria-selected="false">ADS-B</button>
       </div>
       <div id="stats-jraw" hidden>
         <div class="cards" id="jraw-stat-cards"></div>
-        <section class="block">
-          <div class="block-head">
-            <h2>Frames, last 24 hours</h2>
-            <span id="jraw-hourly-total" class="muted"></span>
-          </div>
-          <div id="jraw-hourly" class="chart"></div>
-        </section>
+        <div id="stats-range-jraw" class="stats-range" role="group" aria-label="Time range of the charts"></div>
+        <section class="block" id="jraw-total-block"></section>
+        <div class="grid2" id="jraw-breakdown"></div>
         <div class="grid2" id="jraw-stat-tables"></div>
       </div>
       <div id="stats-mt">
       <div class="cards" id="stat-cards"></div>
+      <div id="stats-range-mt" class="stats-range" role="group" aria-label="Time range of the charts"></div>
 
       <div class="grid2">
-        <section class="block">
-          <div class="block-head">
-            <h2>Packets, last 24 hours</h2>
-            <span id="hourly-total" class="muted"></span>
-          </div>
-          <div id="hourly" class="chart"></div>
-        </section>
+        <section class="block" id="mt-total-block"></section>
         <section class="block">
           <div class="block-head">
             <h2>Channel mix</h2>
@@ -76,6 +69,8 @@
           </div>
         </section>
       </div>
+
+      <div class="grid2" id="mt-breakdown"></div>
 
       <div class="grid2">
         <section class="block">
@@ -171,6 +166,7 @@
       <div class="toolbar">
         <label class="toggle"><input type="checkbox" id="map-meshtastic" checked> Meshtastic</label>
         <label class="toggle"><input type="checkbox" id="map-meshcore" checked> MeshCore</label>
+        <label class="toggle"><input type="checkbox" id="map-aircraft" checked> Aircraft</label>
         <select id="map-channel" aria-label="Channel"><option value="">All channels</option></select>
         <select id="map-sf" aria-label="Spreading factor"><option value="">Any SF</option></select>
         <select id="map-via" aria-label="Heard via">
@@ -277,15 +273,58 @@
           <option value="200">Last 200 packets</option>
           <option value="500">Last 500 packets</option>
         </select>
+        <span class="matrix-networks" id="matrix-networks" hidden>
+          <label class="toggle"><input type="checkbox" data-network="meshtastic" checked> Meshtastic</label>
+          <label class="toggle"><input type="checkbox" data-network="meshcore"> MeshCore</label>
+          <label class="toggle"><input type="checkbox" data-network="reticulum"> Reticulum</label>
+        </span>
         <label class="toggle" id="matrix-mqtt-toggle" hidden><input type="checkbox" id="matrix-mqtt" checked> MQTT columns</label>
         <label class="toggle" id="matrix-diag-toggle" hidden><input type="checkbox" id="matrix-diag"> Δf · CR · SF</label>
         <span class="muted" id="receptions-count"></span>
       </div>
       <div id="receptions-list" class="raw-list"></div>
       <div id="receptions-matrix" hidden>
-        <p class="muted matrix-note">Meshtastic packets, newest first. Each column is one receiver (your radios first, then MQTT gateways); a cell shows the first copy that receiver heard: RSSI · SNR, hops used/start, and ×n when it heard more copies. Hover a cell for the details.</p>
+        <p class="muted matrix-note">Packets of the ticked networks, newest first. Each column is one receiver (your radios first, then MQTT gateways); a cell shows the first copy that receiver heard: RSSI · SNR, hops (Meshtastic: used/start), ×n when it heard more copies, and who relayed it to the receiver (Meshtastic: the last byte of the relay's node id; MeshCore: the last repeater in the path). Hover a cell for the details.</p>
         <div class="table-wrap matrix-wrap"><table class="matrix" id="matrix-table"></table></div>
       </div>
+    </section>
+
+    <section id="tab-aircraft" class="panel">
+      <div class="toolbar">
+        <select id="aircraft-max-age" aria-label="Last heard">
+          <option value="300">Heard in the last 5 minutes</option>
+          <option value="900">Heard in the last 15 minutes</option>
+          <option value="3600" selected>Heard in the last hour</option>
+          <option value="86400">Heard in the last 24 hours</option>
+        </select>
+        <input id="aircraft-search" type="search" placeholder="Callsign, ICAO or squawk" aria-label="Search aircraft">
+        <span class="muted" id="aircraft-count"></span>
+        <span class="bad-value" id="aircraft-bad" hidden></span>
+      </div>
+      <p class="muted panel-note">ADS-B from OxiMesh nodes (<code>SETADSB ON</code>, JRAW type 3). Values in red are
+        implausible or failed a check; they are kept so problems stay visible.</p>
+      <div class="table-wrap">
+        <table class="aircraft-table">
+          <thead><tr>
+            <th>Callsign</th><th>ICAO</th><th>Squawk</th><th class="num">Altitude</th><th class="num">Speed</th>
+            <th class="num">Track</th><th class="num">V/S</th><th>Position</th><th class="num">Msgs</th>
+            <th class="num">RSSI</th><th>Receiver</th><th>Seen</th>
+          </tr></thead>
+          <tbody id="aircraft-list"></tbody>
+        </table>
+      </div>
+      <section class="block">
+        <div class="block-head">
+          <h2 id="aircraft-frames-title">Latest frames</h2>
+          <button id="aircraft-frames-all" class="button" type="button" hidden>Show all aircraft</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Time</th><th>Receiver</th><th class="num">RSSI</th><th>Status</th><th>Decoded</th><th>Frame</th></tr></thead>
+            <tbody id="aircraft-frames"></tbody>
+          </table>
+        </div>
+      </section>
     </section>
 
     <section id="tab-traces" class="panel">
@@ -308,6 +347,24 @@
       <div id="sources-list" class="source-list"></div>
     </section>
   </main>
+
+  <dialog id="chart-dialog" aria-labelledby="chart-dialog-title">
+    <div class="dialog-head">
+      <h2 id="chart-dialog-title">Chart</h2>
+      <div class="dialog-actions">
+        <div class="seg" id="chart-mode" role="group" aria-label="Chart style">
+          <button type="button" data-mode="bars">Bars</button>
+          <button type="button" data-mode="lines">Lines</button>
+        </div>
+        <button id="chart-dialog-close" class="button" type="button">Close</button>
+      </div>
+    </div>
+    <div id="chart-dialog-range" role="group" aria-label="Time range of the charts"></div>
+    <div id="chart-dialog-sub" class="muted"></div>
+    <div id="chart-dialog-chart"></div>
+    <div id="chart-dialog-legend" class="table-wrap"></div>
+    <p class="muted chart-help">Drag across the chart to zoom in · ◀ ▶ move the window, − zooms out · click a series to show only it, Ctrl/⌘/Shift-click to show or hide just that one · Esc closes. The range is shared with the page.</p>
+  </dialog>
 
   <dialog id="node-dialog">
     <div class="dialog-head">

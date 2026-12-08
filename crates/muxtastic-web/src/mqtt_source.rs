@@ -258,6 +258,7 @@ fn feed_kind(topic: &str) -> Option<RawTunnelKind> {
     match topic.split('/').next()? {
         "jencore" => Some(RawTunnelKind::MeshCore),
         "jenrnode" => Some(RawTunnelKind::RNode),
+        "adsb" => Some(RawTunnelKind::Adsb),
         _ => None,
     }
 }
@@ -312,6 +313,7 @@ mod tests {
             feed_kind("jenrnode/EU_868/!11223344"),
             Some(RawTunnelKind::RNode)
         );
+        assert_eq!(feed_kind("adsb/EU_868/!1234abcd"), Some(RawTunnelKind::Adsb));
         assert_eq!(feed_kind("msh/EU_868/2/e/x/!1"), None);
         assert_eq!(
             gateway_from_topic("jencore/EU_868/!11223344"),

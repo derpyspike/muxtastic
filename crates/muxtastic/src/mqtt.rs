@@ -312,6 +312,7 @@ pub struct MqttBridge {
     standard_mirrored: AtomicU64,
     jencore_raw_published: AtomicU64,
     jenrnode_raw_published: AtomicU64,
+    adsb_raw_published: AtomicU64,
     dropped_uplink: AtomicU64,
     dropped_downlink_disabled: AtomicU64,
     loop_guard_drops: AtomicU64,
@@ -380,6 +381,7 @@ impl MqttBridge {
             standard_mirrored: AtomicU64::new(0),
             jencore_raw_published: AtomicU64::new(0),
             jenrnode_raw_published: AtomicU64::new(0),
+            adsb_raw_published: AtomicU64::new(0),
             dropped_uplink: AtomicU64::new(0),
             dropped_downlink_disabled: AtomicU64::new(0),
             loop_guard_drops: AtomicU64::new(0),
@@ -825,7 +827,9 @@ impl MqttBridge {
     /// Independent of `raw_uplink` and `standard_mirror`.
     pub async fn publish_raw_tunnel_frame(&self, frame: &RawTunnelFrame) -> bool {
         if !self.config.enabled
-            || (!self.config.jencore_raw_uplink && !self.config.jenrnode_raw_uplink)
+            || (!self.config.jencore_raw_uplink
+                && !self.config.jenrnode_raw_uplink
+                && !self.config.adsb_raw_uplink)
         {
             return false;
         }
@@ -840,6 +844,11 @@ impl MqttBridge {
                 self.config.jenrnode_raw_uplink,
                 self.config.jenrnode_root_topic.as_str(),
                 &self.jenrnode_raw_published,
+            ),
+            RawTunnelKind::Adsb => (
+                self.config.adsb_raw_uplink,
+                self.config.adsb_root_topic.as_str(),
+                &self.adsb_raw_published,
             ),
         };
         if !enabled || frame.frame.is_empty() {
@@ -940,6 +949,7 @@ impl MqttBridge {
             standard: self.standard_mirrored.load(Ordering::Relaxed),
             jencore_raw: self.jencore_raw_published.load(Ordering::Relaxed),
             jenrnode_raw: self.jenrnode_raw_published.load(Ordering::Relaxed),
+            adsb_raw: self.adsb_raw_published.load(Ordering::Relaxed),
             dropped_uplink: self.dropped_uplink.load(Ordering::Relaxed),
             dropped_downlink: self.dropped_downlink_disabled.load(Ordering::Relaxed),
             loop_guard: self.loop_guard_drops.load(Ordering::Relaxed),
@@ -957,6 +967,7 @@ struct MqttStats {
     standard: u64,
     jencore_raw: u64,
     jenrnode_raw: u64,
+    adsb_raw: u64,
     dropped_uplink: u64,
     dropped_downlink: u64,
     loop_guard: u64,
@@ -978,6 +989,7 @@ async fn stats_loop(bridge: Arc<MqttBridge>, mut shutdown: watch::Receiver<bool>
                     standard = stats.standard,
                     jencore_raw = stats.jencore_raw,
                     jenrnode_raw = stats.jenrnode_raw,
+                    adsb_raw = stats.adsb_raw,
                     dropped_uplink = stats.dropped_uplink,
                     dropped_downlink = stats.dropped_downlink,
                     loop_guard = stats.loop_guard,

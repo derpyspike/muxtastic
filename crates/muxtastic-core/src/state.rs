@@ -14,6 +14,9 @@ use meshtastic::Message;
 /// for new senders (busy meshes, MQTT downlink) for a long time.
 pub const MAX_KNOWN_NODES: usize = 2000;
 
+/// Upper bound for [`StateCache::files`]; a radio's flash holds a few dozen.
+pub const MAX_FILES: usize = 512;
+
 #[derive(Debug, Default, Clone)]
 pub struct StateCache {
     pub my_node_num: u32,
@@ -27,6 +30,9 @@ pub struct StateCache {
     pub config_frames: Vec<(String, Vec<u8>)>,
     /// Raw `FromRadio` module-config frames, keyed by subtype ("mqtt", ...).
     pub module_config_frames: Vec<(String, Vec<u8>)>,
+    /// The node's file list (`FileInfo`) from its latest config dump; apps
+    /// use it to pick files for XModem transfers.
+    pub files: Vec<pb::FileInfo>,
 }
 
 impl StateCache {
@@ -51,7 +57,10 @@ impl StateCache {
             from_radio::PayloadVariant::MyInfo(mi) => {
                 self.my_node_num = mi.my_node_num;
                 self.my_info = Some(mi.clone());
+                // MyInfo starts a config dump, which lists the files again.
+                self.files.clear();
             }
+            from_radio::PayloadVariant::FileInfo(file) => self.upsert_file(file.clone()),
             from_radio::PayloadVariant::Metadata(md) => {
                 self.metadata = Some(md.clone());
             }
@@ -72,6 +81,14 @@ impl StateCache {
             from_radio::PayloadVariant::NodeInfo(ni) => self.upsert_node(ni.clone()),
             from_radio::PayloadVariant::Packet(pkt) => self.apply_packet(pkt),
             _ => {}
+        }
+    }
+
+    fn upsert_file(&mut self, file: pb::FileInfo) {
+        if let Some(existing) = self.files.iter_mut().find(|f| f.file_name == file.file_name) {
+            *existing = file;
+        } else if self.files.len() < MAX_FILES {
+            self.files.push(file);
         }
     }
 
@@ -345,5 +362,42 @@ mod tests {
         assert_eq!(node.user.as_ref().unwrap().long_name, "Alice");
         assert_eq!(node.hops_away, Some(1));
         assert_eq!(node.last_heard, 99);
+    }
+
+    #[test]
+    fn each_config_dump_replaces_the_file_list() {
+        let frame = |variant| {
+            pb::FromRadio {
+                id: 0,
+                payload_variant: Some(variant),
+            }
+            .encode_to_vec()
+        };
+        let file = |name: &str, size| {
+            frame(from_radio::PayloadVariant::FileInfo(pb::FileInfo {
+                file_name: name.into(),
+                size_bytes: size,
+            }))
+        };
+        let my_info = frame(from_radio::PayloadVariant::MyInfo(Default::default()));
+
+        let mut cache = StateCache::new();
+        cache.apply(&my_info);
+        cache.apply(&file("/a", 1));
+        cache.apply(&file("/b", 2));
+        cache.apply(&file("/a", 3));
+        let names = |cache: &StateCache| {
+            cache
+                .files
+                .iter()
+                .map(|f| (f.file_name.clone(), f.size_bytes))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&cache), [("/a".to_string(), 3), ("/b".to_string(), 2)]);
+
+        // A deleted file disappears with the next dump.
+        cache.apply(&my_info);
+        cache.apply(&file("/b", 2));
+        assert_eq!(names(&cache), [("/b".to_string(), 2)]);
     }
 }

@@ -64,7 +64,7 @@ web:
     username: ""
     password: ""
     client_id: "muxtastic-webd"
-    topics: ["msh/#", "raw/#", "jencore/#", "jenrnode/#"]
+    topics: ["msh/#", "raw/#", "jencore/#", "jenrnode/#", "adsb/#"]
     keepalive: 60
   # Extra channel keys for decoding opaque packets. The key is base64 (1-byte,
   # 16-byte or 32-byte PSK). A "*" name tries the key against any channel hash.

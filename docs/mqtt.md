@@ -27,6 +27,7 @@ LoRa mesh ◄──► physical node
 | Raw gateway | per-leg `raw_uplink` + per-leg scope (`uncovered` or `all`) + LoRa transport | `raw/{region}/!{sender}` | same rule, evaluated independently |
 | JenCore raw feed | reassembled JRAW type 1 + `jencore_raw_uplink` | `jencore/{region}/!{gateway}` raw frame bytes | same |
 | JenRNode raw feed | reassembled JRAW type 2 + `jenrnode_raw_uplink` | `jenrnode/{region}/!{gateway}` raw frame bytes | same |
+| ADS-B feed | OxiMesh JRAW type 3 + `adsb_raw_uplink` | `adsb/{region}/!{gateway}` batch bytes (17-byte entries) | same |
 | Downlink | broker message when `downlink_enabled=true` | never sent to a broker | never |
 
 Shared gates: packets with `via_mqtt=true` and non-LoRa transports
@@ -72,6 +73,8 @@ jencore_raw_uplink = false
 jenrnode_raw_uplink = false
 jencore_root_topic = "jencore"
 jenrnode_root_topic = "jenrnode"
+adsb_raw_uplink = false
+adsb_root_topic = "adsb"
 
 keepalive = 60
 
@@ -146,7 +149,7 @@ phone API when `FEATURE_RAW_TUNNEL_TO_PHONE` is enabled. Each frame arrives as a
 `MeshPacket` with the **encrypted** payload variant and a 9-byte header:
 
 ```
-"JRAW" | version(1) | type(1=MeshCore, 2=RNode) | seq | chunk index | chunk count | data
+"JRAW" | version(1) | type(1=MeshCore, 2=RNode, 3=ADS-B) | seq | chunk index | chunk count | data
 ```
 
 Frames up to 247 bytes use one chunk; 248–494 bytes use two. Muxtastic detects
@@ -156,7 +159,13 @@ publishes the **reassembled raw frame bytes** on the feed topics:
 ```
 jencore/{region}/!{gatewayhex}    # type 1: full MeshCore/JenCore frame
 jenrnode/{region}/!{gatewayhex}   # type 2: RNode/Reticulum payload
+adsb/{region}/!{gatewayhex}       # type 3: OxiMesh ADS-B batch
 ```
+
+An ADS-B batch is published as the node sent it: up to 14 entries of 17 bytes
+(`ms since the batch's first frame` u16 LE, `RSSI` i8, the 14-byte Mode S
+frame). The web UI's MQTT source subscribes to `adsb/#` and decodes it like
+a batch from a local node.
 
 - The gateway id is the enclosing `MeshPacket.from`: the local node that heard
   the frame. The original sender is inside the raw frame.

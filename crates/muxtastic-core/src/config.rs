@@ -31,6 +31,8 @@ pub struct Config {
     pub web: WebConfig,
     pub mqtt_bridge: MqttBridgeConfig,
     pub logging: LoggingConfig,
+    /// ADS-B from OxiMesh nodes (JRAW type 3): history and the AVR feed.
+    pub adsb: AdsbConfig,
     /// Optional multi-node layout. When empty, the legacy `node`/`server`/
     /// `virtual_node`/`mqtt_bridge` fields form one implicit node.
     pub nodes: Vec<NodeInstanceConfig>,
@@ -308,6 +310,46 @@ impl Default for WebConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct AdsbConfig {
+    /// Hours of raw ADS-B frames and aircraft tracks to keep; 0 keeps them
+    /// forever. The per-aircraft summary follows `web.retention_days`.
+    pub frame_retention_hours: u64,
+    /// Serve every frame as AVR text (`*8D...;`), the dump1090 format, for
+    /// tar1090, Virtual Radar Server and similar tools.
+    pub avr_enabled: bool,
+    pub avr_host: String,
+    pub avr_port: u16,
+    /// Where positions are decoded from when the receiving node reports no
+    /// position (single-frame CPR decoding and the range check need one).
+    pub reference_latitude: Option<f64>,
+    pub reference_longitude: Option<f64>,
+}
+
+impl AdsbConfig {
+    /// The reference position, when both coordinates are set and valid.
+    pub fn reference(&self) -> Option<(f64, f64)> {
+        match (self.reference_latitude, self.reference_longitude) {
+            (Some(lat), Some(lon)) if lat.abs() <= 90.0 && lon.abs() <= 180.0 => Some((lat, lon)),
+            _ => None,
+        }
+    }
+}
+
+impl Default for AdsbConfig {
+    fn default() -> Self {
+        Self {
+            frame_retention_hours: 24,
+            avr_enabled: false,
+            avr_host: "127.0.0.1".into(),
+            avr_port: 30002,
+            reference_latitude: None,
+            reference_longitude: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct WebMqttConfig {
     pub enabled: bool,
     pub broker: String,
@@ -335,6 +377,7 @@ impl Default for WebMqttConfig {
                 "raw/#".into(),
                 "jencore/#".into(),
                 "jenrnode/#".into(),
+                "adsb/#".into(),
             ],
             keepalive: 60,
         }
@@ -401,6 +444,9 @@ pub struct MqttBridgeConfig {
     pub jenrnode_raw_uplink: bool,
     pub jencore_root_topic: String,
     pub jenrnode_root_topic: String,
+    /// Publish OxiMesh ADS-B batches (JRAW type 3) to `adsb_root_topic`.
+    pub adsb_raw_uplink: bool,
+    pub adsb_root_topic: String,
     pub keepalive: u64,
     pub broker2: Option<SecondaryMqttConfig>,
 }
@@ -428,6 +474,8 @@ impl Default for MqttBridgeConfig {
             jenrnode_raw_uplink: false,
             jencore_root_topic: "jencore".into(),
             jenrnode_root_topic: "jenrnode".into(),
+            adsb_raw_uplink: false,
+            adsb_root_topic: "adsb".into(),
             keepalive: 60,
             broker2: None,
         }
@@ -609,7 +657,7 @@ console = false
         assert_eq!(config.web.port, 8080);
         assert_eq!(config.web.retention_days, 7);
         assert!(!config.web.mqtt.enabled);
-        assert_eq!(config.web.mqtt.topics.len(), 4);
+        assert_eq!(config.web.mqtt.topics.len(), 5);
         assert!(!config.web.try_all_one_byte_keys);
         assert!(config.validate().is_ok());
     }
@@ -728,5 +776,48 @@ port = 4405
     fn rejects_renamed_keys() {
         assert!(toml::from_str::<Config>("[mqtt_bridge]\ngateway_enabled = true\n").is_err());
         assert!(toml::from_str::<Config>("[mqtt_bridge]\nraw_mirror_all = true\n").is_err());
+    }
+
+    #[test]
+    fn adsb_settings_default_and_parse() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.adsb.frame_retention_hours, 24);
+        assert!(!config.adsb.avr_enabled);
+        assert_eq!(config.adsb.avr_port, 30002);
+        assert_eq!(config.adsb.reference(), None);
+        assert!(!config.mqtt_bridge.adsb_raw_uplink);
+        assert_eq!(config.mqtt_bridge.adsb_root_topic, "adsb");
+        assert!(config.web.mqtt.topics.contains(&"adsb/#".to_string()));
+
+        let config: Config = toml::from_str(
+            r#"
+[adsb]
+frame_retention_hours = 6
+avr_enabled = true
+avr_host = "0.0.0.0"
+avr_port = 31002
+reference_latitude = 52.3
+reference_longitude = 4.9
+
+[[nodes]]
+name = "receiver"
+[nodes.server]
+port = 4410
+[nodes.mqtt_bridge]
+adsb_raw_uplink = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.adsb.frame_retention_hours, 6);
+        assert!(config.adsb.avr_enabled);
+        assert_eq!(config.adsb.reference(), Some((52.3, 4.9)));
+        assert!(config.nodes[0].mqtt_bridge.adsb_raw_uplink);
+
+        // Half a reference, or an impossible one, is no reference.
+        let config: Config = toml::from_str("[adsb]\nreference_latitude = 52.3\n").unwrap();
+        assert_eq!(config.adsb.reference(), None);
+        let config: Config =
+            toml::from_str("[adsb]\nreference_latitude = 140.0\nreference_longitude = 1.0\n").unwrap();
+        assert_eq!(config.adsb.reference(), None);
     }
 }

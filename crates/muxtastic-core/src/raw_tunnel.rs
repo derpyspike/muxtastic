@@ -6,7 +6,7 @@
 //! ```text
 //! 0..3  "JRAW"
 //! 4     version (1)
-//! 5     type (1 = MeshCore/JenCore, 2 = RNode/Reticulum)
+//! 5     type (1 = MeshCore/JenCore, 2 = RNode/Reticulum, 3 = ADS-B batch)
 //! 6     sequence (1..255)
 //! 7     chunk index (0..count-1)
 //! 8     chunk count (1..2)
@@ -35,6 +35,9 @@ pub enum RawTunnelKind {
     MeshCore,
     /// Reticulum payload with the RNode 1-byte header stripped (type 2).
     RNode,
+    /// OxiMesh `SETADSB`: a batch of 1090 MHz Mode S frames (type 3), see
+    /// [`crate::adsb`]. Node to phone only.
+    Adsb,
 }
 
 impl RawTunnelKind {
@@ -42,6 +45,7 @@ impl RawTunnelKind {
         match value {
             1 => Some(Self::MeshCore),
             2 => Some(Self::RNode),
+            3 => Some(Self::Adsb),
             _ => None,
         }
     }
@@ -50,6 +54,7 @@ impl RawTunnelKind {
         match self {
             Self::MeshCore => 1,
             Self::RNode => 2,
+            Self::Adsb => 3,
         }
     }
 
@@ -57,6 +62,7 @@ impl RawTunnelKind {
         match self {
             Self::MeshCore => "jencore",
             Self::RNode => "jenrnode",
+            Self::Adsb => "adsb",
         }
     }
 }
@@ -404,6 +410,26 @@ pub fn parse_reticulum_frame(frame: &[u8]) -> Option<ReticulumInfo> {
         public_key,
         node_name,
     })
+}
+
+/// Identity shared by every copy of a Reticulum packet, the way RNS computes
+/// it (`Packet.get_hashable_part`): SHA-256 over the low flag nibble and the
+/// packet after the hops byte, minus the transport id of a HEADER_2 packet.
+/// Hops and the header type change at every relay, so they are left out.
+/// The first 8 bytes are kept, like [`MeshCoreInfo::packet_hash`].
+pub fn reticulum_packet_hash(frame: &[u8]) -> Option<[u8; 8]> {
+    use sha2::{Digest, Sha256};
+    const TRANSPORT_ID_LEN: usize = 16;
+    let (&flags, _) = frame.split_first()?;
+    let header_type = (flags >> 6) & 0x01;
+    let rest = frame.get(2 + if header_type == 1 { TRANSPORT_ID_LEN } else { 0 }..)?;
+    let mut hasher = Sha256::new();
+    hasher.update([flags & 0x0F]);
+    hasher.update(rest);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&digest[..8]);
+    Some(out)
 }
 
 /// The parts of a MeshCore frame that can be read without its crypto keys.
@@ -919,7 +945,12 @@ mod tests {
         assert!(parse_chunk(b"JRA").is_none());
         assert!(parse_chunk(b"XRAW\x01\x01\x01\x00\x01x").is_none());
         assert!(parse_chunk(b"JRAW\x02\x01\x01\x00\x01x").is_none());
-        assert!(parse_chunk(b"JRAW\x01\x03\x01\x00\x01x").is_none());
+        // Type 3 is OxiMesh ADS-B; 4 is not a known type.
+        assert!(parse_chunk(b"JRAW\x01\x04\x01\x00\x01x").is_none());
+        assert_eq!(
+            parse_chunk(b"JRAW\x01\x03\x01\x00\x01x").map(|chunk| chunk.kind),
+            Some(RawTunnelKind::Adsb)
+        );
         assert!(parse_chunk(b"JRAW\x01\x01\x01\x00\x00x").is_none());
         assert!(parse_chunk(b"JRAW\x01\x01\x01\x00\x03x").is_none());
         assert!(parse_chunk(b"JRAW\x01\x01\x01\x01\x01x").is_none());
@@ -1120,5 +1151,32 @@ mod tests {
         assert_eq!(info.destination_hash, "abababababababababababababababab");
         assert_eq!(info.node_name.as_deref(), Some("Test Node"));
         assert_eq!(info.public_key.as_ref().map(Vec::len), Some(64));
+    }
+
+    #[test]
+    fn reticulum_copies_share_a_packet_hash_across_relays() {
+        // HEADER_1 as sent: flags, hops 0, destination, context, data.
+        let mut direct = vec![0x00, 0];
+        direct.extend_from_slice(&[0xAB; 16]);
+        direct.push(0x00);
+        direct.extend_from_slice(b"hello");
+        // The same packet after a transport relay: HEADER_2 with a transport
+        // id, the hops byte bumped and the transport type bit set.
+        let mut relayed = vec![0x50, 1];
+        relayed.extend_from_slice(&[0xCD; 16]);
+        relayed.extend_from_slice(&direct[2..]);
+        let hash = reticulum_packet_hash(&direct).expect("hash");
+        assert_eq!(reticulum_packet_hash(&relayed), Some(hash));
+
+        // Different data is a different packet.
+        let mut other = direct.clone();
+        *other.last_mut().unwrap() ^= 1;
+        assert_ne!(reticulum_packet_hash(&other), Some(hash));
+        // Same body, different packet type: also different.
+        let mut announce = direct.clone();
+        announce[0] = 0x01;
+        assert_ne!(reticulum_packet_hash(&announce), Some(hash));
+        assert_eq!(reticulum_packet_hash(&[]), None);
+        assert_eq!(reticulum_packet_hash(&[0x40, 0, 1, 2]), None);
     }
 }

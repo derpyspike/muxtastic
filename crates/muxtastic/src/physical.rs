@@ -247,6 +247,21 @@ pub(crate) async fn handle_from_radio(state: &Arc<AppState>, payload: Vec<u8>) {
             }
         }
         PhysicalRoute::ConfigDump => debug!("suppressing the node config dump"),
+        PhysicalRoute::Xmodem => {
+            let Some(from_radio::PayloadVariant::XmodemPacket(xmodem)) = &frame.payload_variant
+            else {
+                return;
+            };
+            let owner = state
+                .xmodem
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .from_node(xmodem, Instant::now());
+            match owner {
+                Some(client) => state.send_to_one_client(payload, client),
+                None => debug!("dropping an XModem frame: no transfer is running"),
+            }
+        }
         PhysicalRoute::Proxy {
             topic,
             payload: proxy_payload,

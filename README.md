@@ -50,6 +50,9 @@ App N ─┘                  Rust/Tokio
   (peer, connected/idle time, RX/TX)
 - Extra channel decryption (base64 PSKs, one-byte keys, `*` wildcards)
 - Admin security, config-dump filtering, mDNS, Docker, multi-arch releases
+- XModem file transfers between an app and the node, one app at a time
+- ADS-B from OxiMesh nodes (`SETADSB`, JRAW type 3): Aircraft tab, planes on
+  the map, ADS-B stats, an optional AVR (dump1090 raw) feed and MQTT topic
 
 ## Quick start
 
@@ -168,6 +171,10 @@ once-per-boot provisioning. Full reference: [docs/mqtt.md](docs/mqtt.md).
 | `addContact` | Always blocked |
 | `from == 0` + PKI | Encryption stripped before forwarding |
 | Node → client | Config dumps suppressed; replay instead |
+| XModem (read or write files on the node) | Needs loopback or `allow_admin_from`, else `CAN` |
+| XModem, two apps | First app owns the transfer, others get `CAN`; node replies go to the owner only |
+| XModem owner leaves mid-transfer | Muxtastic sends the node `CAN`; transfer also frees after 30 s of silence |
+| Node file list (`FileInfo`) | Cached from the config dump and included in the replay |
 
 Framing: `0x94 0xC3` + 2-byte length, max 512 bytes; `ToRadio`/`FromRadio`
 protobufs.
@@ -189,7 +196,7 @@ cargo fmt --all --check
 
 ## Releases
 
-Push a tag that matches the Cargo version (`v0.3.1` for `0.3.1`), then run
+Push a tag that matches the Cargo version (`v0.4.0` for `0.4.0`), then run
 **Actions → Release → Run workflow** with that tag. The workflow checks out the
 tag, refuses a tag/version mismatch, runs the tests, and builds Linux x86_64,
 ARM64 and ARMv7 archives with checksums via [`.github/workflows/release.yml`](.github/workflows/release.yml).

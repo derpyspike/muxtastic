@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod avr;
 mod client;
 mod config_loader;
 mod logging;
@@ -172,8 +173,10 @@ async fn main() -> anyhow::Result<()> {
         spawn_cleanup(
             Arc::clone(&database),
             config.web.retention_days,
+            config.adsb.frame_retention_hours,
             shutdown.subscribe(),
         );
+        spawn_avr(&config, &database, &shutdown);
 
         if config.web.mqtt.enabled {
             info!(
@@ -258,8 +261,10 @@ async fn main() -> anyhow::Result<()> {
         spawn_cleanup(
             Arc::clone(database),
             config.web.retention_days,
+            config.adsb.frame_retention_hours,
             shutdown.subscribe(),
         );
+        spawn_avr(&config, database, &shutdown);
 
         if external_mqtt_enabled {
             let local_nodes = node_states.clone();
@@ -441,9 +446,26 @@ async fn run_bridge(state: Arc<app::AppState>, provision: bool) {
     bridge.stop();
 }
 
+/// Serve ADS-B frames as AVR text when `[adsb] avr_enabled` is set.
+fn spawn_avr(
+    config: &Config,
+    database: &Arc<muxtastic_web::Database>,
+    shutdown: &watch::Sender<bool>,
+) {
+    if config.adsb.avr_enabled {
+        tokio::spawn(avr::run(
+            Arc::clone(database),
+            config.adsb.avr_host.clone(),
+            config.adsb.avr_port,
+            shutdown.subscribe(),
+        ));
+    }
+}
+
 fn spawn_cleanup(
     database: Arc<muxtastic_web::Database>,
     days: u64,
+    adsb_hours: u64,
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -457,6 +479,11 @@ fn spawn_cleanup(
                 } else {
                     Ok(0)
                 };
+                match db.cleanup_adsb(adsb_hours, days) {
+                    Ok(0) => {}
+                    Ok(removed) => info!(removed, adsb_hours, "pruned old ADS-B history"),
+                    Err(error) => warn!(%error, "ADS-B history cleanup failed"),
+                }
                 db.refresh_statistics();
                 removed
             });
@@ -540,6 +567,7 @@ fn open_web_database(config: &Config) -> Option<Arc<muxtastic_web::Database>> {
     );
     match muxtastic_web::Database::open_with_keys(database_path, extra_channels, meshcore) {
         Ok((database, receiver)) => {
+            database.set_adsb_reference(config.adsb.reference());
             tokio::spawn(muxtastic_web::run_writer(
                 Arc::downgrade(&database),
                 receiver,

@@ -39,7 +39,7 @@ tls = true
 username = ""
 password = ""
 client_id = "muxtastic-webd"
-topics = ["msh/#", "raw/#", "jencore/#", "jenrnode/#"]
+topics = ["msh/#", "raw/#", "jencore/#", "jenrnode/#", "adsb/#"]
 keepalive = 60
 ```
 
@@ -70,6 +70,7 @@ Ingestion rules:
   is not stored again.
 - `jencore/#` and `jenrnode/#`: the payload is stored as a reassembled raw frame
   (`raw_frames`), using the `!nodeid` topic suffix as the gateway.
+- `adsb/#`: OxiMesh ADS-B batches, decoded into the ADS-B tables (see ADS-B).
 - Retained messages are skipped to avoid replaying stale history.
 - The source never publishes, so it cannot create MQTT loops.
 
@@ -258,6 +259,52 @@ map_attribution = "© OpenStreetMap contributors"
 Point `map_tile_url` at your own tile server to keep that private, or set it to
 `""` to show the markers on a plain background with no outside requests.
 
+## ADS-B (aircraft)
+
+OxiMesh nodes with an LR2021 radio can listen on 1090 MHz (`SETADSB ON`)
+and send what they hear as JRAW type 3 batches: up to 14 entries of 17 bytes,
+`[ms since first frame u16 LE][RSSI i8][14-byte Mode S frame]`. While ADS-B
+is on, that node hears nothing on the mesh.
+
+Muxtastic decodes DF17/DF18 extended squitters (`muxtastic-core/src/adsb.rs`,
+after "The 1090 Megahertz Riddle"): callsign and category, barometric or GNSS
+altitude (including Gillham codes), airborne and surface positions (CPR from
+an even/odd pair, or one frame against the aircraft's last position or the
+receiver), ground speed and track, airspeed and heading, vertical rate, and
+squawk and emergency state from aircraft-status messages. The radio writes
+the parity bytes itself, so other downlink formats lose their address; they
+are stored as `not_adsb` and make no aircraft.
+
+Every frame is kept, with a status: `ok`, `duplicate` (the same frame from
+another receiver or path within 2 s, stored but not counted twice; one
+receiver hearing the same bytes again is a new message), `other` (an ADS-B
+type that is not decoded), and as bad data `crc`, `not_adsb` and `bad_batch`
+(a batch that is not whole entries). A position more than 600 km from the
+receiver (100 km on the ground), or after a jump faster than 1,500 km/h, is
+kept as `implausible` and shown in red. The receiver's position comes from its
+node record, or from `[adsb] reference_latitude/longitude` when it has none.
+
+- **Aircraft** tab: aircraft heard in the chosen window with callsign, ICAO
+  address, squawk (7500/7600/7700 and emergency states in red), altitude,
+  speed, track, vertical rate, position and how it was decoded, message
+  count, RSSI and receiver. Click a row for its frames; the frame list shows
+  time to the millisecond, receiver, RSSI, status, a decoded summary and the
+  hex frame.
+- **Map**: an *Aircraft* layer with the planes heard in the last 15 minutes,
+  pointing along their track, with a callsign label and a 20-minute trail.
+  Implausible positions are red; aircraft on the ground are grey.
+- **Mesh Stats → ADS-B**: frame and aircraft counts, frames by status and by
+  receiver, and charts by message type, status and receiver over the chosen
+  time range.
+
+Settings (`[adsb]`): `frame_retention_hours` (default 24) for raw frames and
+tracks (aircraft follow `web.retention_days`); `avr_enabled`, `avr_host`,
+`avr_port` (default off, `127.0.0.1:30002`) serve every frame once as AVR
+text (`*8D…;`), the dump1090 raw format, for tar1090/readsb
+(`--net-connector host,30002,raw_in`) and similar tools. The MQTT bridge
+publishes batches to `adsb/{region}/!{gateway}` with `adsb_raw_uplink`; the
+MQTT source reads `adsb/#`.
+
 ## Connected node header
 
 The header shows one card per physical node, to the right of the Muxtastic
@@ -287,13 +334,42 @@ no local node, so the row is hidden.
   packets; Reticulum shows
   frames, announced destinations, packet types and contexts. Meshtastic: total packets, messages, nodes, payload bytes, raw frames,
   receptions and multi-heard packets; per-hour packet/byte counts for the last
-  hour; a 24-hour packet chart; channel-mix and portnum pie charts; portnum,
+  hour; a packet chart over the chosen time range; channel-mix and portnum pie charts; portnum,
   transport, channel and top-sender breakdowns with percentages; separate cards for the
   `via_mqtt` flag, broker-sourced packets and reception totals. Decoded, opaque,
   decrypted and PKI packet counts are separate; opaque channel hashes use synthetic
   channel ids above the configured channels. Except for the transport
   breakdown, packets whose transport is `TRANSPORT_INTERNAL` are excluded from
   the aggregate stats.
+
+  Every network also has stacked bar charts (`/api/hourly-breakdown`) that
+  split each time bucket by one property per chart. Meshtastic: channel, packet
+  type (portnum, or "encrypted"), hops the first copy heard had used, and how
+  the packet arrived (LoRa, MQTT broker, client app, LoRa with the
+  `via_mqtt` flag). MeshCore: payload type, channel (group frames opened with
+  the configured keys; the bare hash with "(no key)" otherwise), route and
+  gateway. Reticulum: packet type, context and gateway. MeshCore and Reticulum
+  count every copy heard, like their frame chart. Each chart keeps its 8 busiest
+  series and folds the rest into a grey "N others"; hops stay in hop order.
+  The legend has each series' total and share in the window; click a series to
+  show only it (click again for all), Ctrl/⌘/Shift-click to show or hide just
+  that one.
+
+  **Time range.** The bar above the charts picks the window: 1h, 6h, 24h
+  (default), 3d, 7d or 30d back from now; ◀ ▶ move it by half a window, − doubles
+  it, and "now" returns to the present. Dragging across any chart zooms into
+  that stretch. The last preset is remembered in the browser. The bucket size
+  follows the window (at most 60 buckets per chart on the page: 1 min for 1h,
+  30 min for 24h, 3 h for 7d, 12 h for 30d) and buckets start on local hours and
+  midnights. The cards, pies and tables are not affected by the range. A
+  stretch with no bars at all on every network usually means the daemon was not
+  running (e.g. 29 Nov 2026 17:39–22:26 in the live database).
+
+  **Large view.** ⤢ on a chart opens it Grafana-style in a dialog: a wider chart
+  with up to 300 buckets, a hover crosshair with every series' count for that
+  bucket, bars or lines, drag-to-zoom, the same range controls, and a sortable
+  legend table (total, share, max, mean per bucket, last bucket). The range is
+  shared with the page; Esc closes it. Polls keep a live window up to date.
 - **Chat** — text-message log with sender, channel, timestamps, SNR/RSSI, hops,
   MQTT markers, the relay node and the Nexus-only `Δf` (Hz), `CR` and `SF`
   diagnostics when the firmware reports them. `SF` comes from Nexus 2.8.301's
@@ -307,7 +383,10 @@ no local node, so the row is hidden.
   channels; the network dropdown shows only Meshtastic messages (including
   bridged `JC:` copies) or only messages decrypted from MeshCore frames.
   Region-scoped MeshCore messages show their region. Packets decoded with an
-  extra channel key show a `decrypted` marker.
+  extra channel key show a `decrypted` marker. Messages keep their line
+  breaks; MeshCore text has `\r\n` and `\r` normalised to `\n`, tabs turned
+  into spaces and every other control character (escape sequences included)
+  dropped.
 - **Nodes** — a family switch for Meshtastic, MeshCore and Reticulum; MeshCore
   and Reticulum lists come from stored JRAW adverts and sort by any column.
   MeshCore nodes that sent an
@@ -343,7 +422,12 @@ no local node, so the row is hidden.
   the newest 50,000 frames of the feed. The Reticulum table filters by packet
   type, context and text.
   Filter the Meshtastic table by protocol, canonical channel, gateway, source
-  and decrypted/not decrypted.
+  and decrypted/not decrypted. A Meshtastic packet heard by more than one
+  gateway has an "N gateways" toggle that opens a table with one line per
+  gateway (and source): when it first heard the packet and how long after the
+  first gateway, SNR, RSSI, `Δf`, `CR`, SF, hops, the relay and how many
+  copies it heard. The line shows that gateway's first copy. A gateway's own packet is labelled
+  "own packet".
 - **Channels** — per-channel packet count, payload bytes, packets/h, bytes/h and
   percentage of all packets, with an expandable node breakdown ordered by
   packet count. The breakdown is fetched (`/api/channel-nodes`) when a channel
@@ -360,12 +444,25 @@ no local node, so the row is hidden.
   - **Live**: recent per-gateway packet observations with receiver,
     packet/from ids, relay node, source, SNR, RSSI, `Δf`, `CR`, SF, hops,
     receive time and a `decrypted` marker.
-  - **Matrix**: the last 50–500 Meshtastic packets as rows and one column per
+  - **Matrix**: the last 50–500 packets as rows and one column per
     receiver (own radios first, then MQTT gateways, each with how many of the
-    shown packets it heard). Every receiver heard from since the oldest packet
+    shown packets it heard). Tick boxes pick the networks: Meshtastic (the
+    default), MeshCore and Reticulum. With more than one ticked, the rows are
+    merged newest first with a network column, and a gateway that hears
+    several networks keeps one column. MeshCore rows are packets grouped by
+    their packet hash, with the sender, payload type and channel. Reticulum rows are grouped by
+    the packet hash RNS itself uses (flags low nibble plus the packet after
+    the hops byte, transport id skipped), with the announce name, packet
+    type/context and destination. Every receiver heard from since the oldest packet
     shown gets a column, even if it heard none of them. A cell holds the
-    *first* copy that receiver heard: RSSI · SNR, `hops used/start`, `×n` when
-    it heard more copies, and optionally `Δf · CR · SF`; it is tinted by SNR
+    *first* copy that receiver heard: RSSI · SNR, hops (Meshtastic
+    `used/start`, MeshCore path length, Reticulum hops byte), `×n` when it
+    heard more copies, who handed the copy to the receiver (`↪`), and
+    optionally `Δf · CR · SF`. For Meshtastic, `↪` is the relay's last node-id byte (all
+    the packet carries; the tooltip lists the known nodes ending in it), and
+    `↪ ?` means the copy had hopped but the receiver reported no relay. For
+    MeshCore, it is the last repeater of the path, named when exactly one known
+    repeater matches, or "direct" when heard straight from the sender. Cells are tinted by SNR
     (≥ 0 dB, −7 to 0 dB, below −7 dB) and outlined red when a value is suspect
     (inconsistent hop fields, bad SF, radio clock far off). The tooltip has
     the details, the last relay and how long after the first receiver it
@@ -427,6 +524,15 @@ The status pills show physical link, MQTT state, connected clients and uptime.
 Polling behaviour:
 
 - Polling stops while the browser tab is hidden and resumes when it is shown.
+- Nodes, Map and Packets hold thousands of rows or megabytes of data and are
+  refreshed every 15 seconds instead (the status header still every 3). Their
+  lists draw 200 nodes or fetch 150 packets at a time, with "Show more" /
+  "Show all" (nodes) and "Load more" / "Load the newest 500" (packets) under
+  the list; new filters start from the first page again. Measured on 2,674
+  nodes: drawing them all takes ~1.6 s, almost all of it table layout in the
+  browser, and 200 take ~0.1 s.
+- Filter lists (`/api/channels`, `/api/packet-filters`, `/api/raw-filters`) are
+  reused for 30 seconds instead of being fetched on every poll.
 - Every request times out after 15 seconds. Switching tabs, changing a filter or
   pressing Refresh cancels the refresh in flight and starts a new one, so a late
   response never overwrites a newer view.
@@ -440,9 +546,15 @@ Polling behaviour:
 - JSON API responses carry an `ETag`. The page sends it back with
   `If-None-Match`; an unchanged response is answered with `304 Not Modified`
   and the page reuses what it already has without parsing or re-rendering it.
-- `/api/stats` scans the whole packet history. When computing it takes 200 ms
-  or more, the result is reused for 10 seconds; smaller databases are always
-  answered fresh.
+- Slow answers (50 ms or more to compute; faster ones, e.g. on a small
+  database, are always fresh) are cached on the server and served
+  stale-while-revalidate:
+  `/api/stats` (scans the whole packet history, ~0.7 s on a week) and
+  `/api/jraw-stats` count as current for 10 s, `/api/channels` for 5 s, the
+  filter lists and `/api/mqtt-gateways` for 15 s, `/api/hourly-breakdown` for
+  10 s per window. An older answer (up to 10 minutes) is still sent at once
+  while one background task computes the next, so a poll never waits for the
+  recomputation; only the first request, or one after 10 idle minutes, does.
 
 Suspect values are shown in red instead of being hidden: timestamps in the
 future or before 2020, a chat message whose radio `rx_time` is more than an
@@ -480,7 +592,8 @@ unknown SNR (`-128`) are marked as unknown.
 | `GET /api/raw?kind=1\|2\|3&limit=200` | Reassembled JRAW or Meshtastic raw frames |
 | `GET /api/channels` | Channels seen in packet history |
 | `GET /api/receptions?limit=200` | Recent per-gateway receptions |
-| `GET /api/reception-matrix?limit=100` | The newest Meshtastic packets (1–500) with the first copy each receiver heard (`receivers`, `packets[].cells`) |
+| `GET /api/reception-matrix?limit=100&networks=meshtastic` | The newest packets (1–500) of the listed networks (`meshtastic`, `meshcore`, `reticulum`, comma-separated; default Meshtastic) with the first copy each receiver heard (`receivers`, `packets[].cells`) |
+| `GET /api/hourly-breakdown?kind=0\|1\|2\|4&range=&end=&buckets=&tz=` | Meshtastic packets (0), MeshCore (1), Reticulum (2) or ADS-B (4; 3 is the Meshtastic raw feed in `/api/raw`) frames per time bucket, split by one property per chart. `range` seconds (300–7776000, default 86400) ending at `end` (unix time, default now); the bucket size is the smallest of 1 min … 7 days giving at most `buckets` (6–400, default 24); `tz` minutes east of UTC aligns buckets to local time. Returns `start`, `end`, `step`, `slots`, `totals` and the charts. Cached per window (see Polling behaviour) |
 | `GET /api/receptions?from_num=N&limit=500` | Receptions for one node, grouped by source in the UI |
 | `GET /api/relay-stats?receiver=!hex&limit=100` | Relay-node packet counts and RSSI/SNR/Δf stats |
 | `GET /api/relay-series?receiver=!hex&limit=2000` | Reception samples for relay line timelines |
@@ -491,6 +604,9 @@ unknown SNR (`-128`) are marked as unknown.
 | `GET /api/jraw-nodes?kind=1\|2&limit=500` | MeshCore or Reticulum nodes from JRAW adverts |
 | `GET /api/mqtt-gateways?limit=500` | Gateways seen in MQTT-sourced packets/raw frames |
 | `GET /api/receptions?from_num=N&packet_id=N` | Per-gateway receptions for one packet |
+| `GET /api/adsb/aircraft?max_age=3600` | Aircraft heard in the last `max_age` seconds (10 s to 7 days), newest first, each with a `trail` of `[lat, lon, altitude_ft, unix, quality]` |
+| `GET /api/adsb/frames?icao=HEX&limit=200` | Newest ADS-B frames (at most 2000), of one aircraft or all, with status and a decoded summary |
+| `GET /api/adsb/stats` | Frame and aircraft counts for the last hour and day, frames by status and receiver |
 
 All responses are JSON except `/` and the static assets.
 

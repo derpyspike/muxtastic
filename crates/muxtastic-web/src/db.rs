@@ -5,7 +5,7 @@
 //! database is a normal SQLite file, so it can be opened with any SQLite client
 //! while the daemon is running.
 
-use crate::util::now_unix;
+use crate::util::{now_unix, now_unix_ms};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -19,8 +19,9 @@ use muxtastic_core::meshcore::MeshCoreKeys;
 use muxtastic_core::nexus::NexusDiagnostics;
 use muxtastic_core::raw_tunnel::{
     meshcore_payload_name, meshcore_route_name, parse_chunk, parse_meshcore_frame,
-    parse_reticulum_frame, reticulum_context_name, reticulum_packet_type_name, LastHop,
-    MeshCoreInfo, RawTunnelFrame, RawTunnelKind,
+    parse_reticulum_frame, reticulum_context_name, reticulum_packet_hash,
+    reticulum_packet_type_name, LastHop, MeshCoreInfo, RawTunnelFrame, RawTunnelKind,
+    ReticulumInfo,
 };
 use muxtastic_core::util::hex;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -82,10 +83,15 @@ const MESHCORE_CHAT_SCAN: i64 = 5_000;
 const MESHCORE_TWIN_SECS: i64 = 120;
 /// Newest frames of one raw feed parsed for the per-feed statistics.
 const JRAW_STATS_SCAN: i64 = 50_000;
-/// Seconds a computed `/api/stats` result is served again.
-const STATS_CACHE_SECS: u64 = 10;
-/// Stats that take less than this to compute are not cached.
-const STATS_CACHE_MIN_MS: u128 = 200;
+/// Windows longer than this read `packets` in full instead of through the
+/// `received_at` index: on a week of history the scan is faster (measured
+/// 2026-12-03 on 126k packets: 7 days 693 ms by index, 424 ms by scan; one
+/// day 64 ms by index, 155 ms by scan).
+const BREAKDOWN_SCAN_SECS: i64 = 2 * 86_400;
+/// Breakdown kind for ADS-B frames. Not 3: in `raw_frames` and `/api/raw`
+/// kind 3 is the Meshtastic raw feed (ADS-B is JRAW type 3 on the wire, but
+/// lives in its own tables).
+pub const BREAKDOWN_ADSB: i64 = 4;
 /// Newest raw frames examined when a filter needs the parsed frame.
 const RAW_FILTER_SCAN: i64 = 50_000;
 // The `(from_num, packet_id)` unique indexes on `packets` and `messages` are
@@ -116,8 +122,10 @@ pub struct Database {
     meshcore: MeshCoreKeys,
     dropped_frames: AtomicU64,
     dropped_raw_frames: AtomicU64,
-    /// Last `/api/stats` result and when it was computed.
-    stats_cache: Mutex<Option<(std::time::Instant, Stats)>>,
+    /// ADS-B tracker state, used by the writer only.
+    adsb: Mutex<crate::adsb_db::AdsbState>,
+    /// Every stored ADS-B frame, for the AVR feed.
+    adsb_feed: tokio::sync::broadcast::Sender<crate::adsb_db::AdsbFeedFrame>,
 }
 
 impl Database {
@@ -186,7 +194,8 @@ impl Database {
                 meshcore,
                 dropped_frames: AtomicU64::new(0),
                 dropped_raw_frames: AtomicU64::new(0),
-                stats_cache: Mutex::new(None),
+                adsb: Mutex::new(crate::adsb_db::AdsbState::default()),
+                adsb_feed: tokio::sync::broadcast::channel(1024).0,
             }),
             rx,
         ))
@@ -261,6 +270,9 @@ impl Database {
 
     #[cfg(test)]
     fn apply(&self, write: DbWrite) -> Result<()> {
+        if matches!(&write, DbWrite::Raw(frame) if frame.kind == RawTunnelKind::Adsb) {
+            return self.apply_batch(vec![write]);
+        }
         let connection = self.conn.lock().unwrap_or_else(|error| error.into_inner());
         apply_write(&connection, write, &self.extra_channels, now_unix())
     }
@@ -268,35 +280,91 @@ impl Database {
     fn apply_batch(&self, writes: Vec<DbWrite>) -> Result<()> {
         let mut connection = self.conn.lock().unwrap_or_else(|error| error.into_inner());
         let transaction = connection.transaction()?;
+        let mut feed = Vec::new();
         for write in writes {
-            if let Err(error) = apply_write(&transaction, write, &self.extra_channels, now_unix()) {
+            let result = match write {
+                // ADS-B batches go to their own tables, never `raw_frames`:
+                // there kind 3 is the Meshtastic raw feed.
+                DbWrite::Raw(frame) if frame.kind == RawTunnelKind::Adsb => {
+                    let mut adsb = self.adsb.lock().unwrap_or_else(|error| error.into_inner());
+                    crate::adsb_db::apply_batch(&transaction, &mut adsb, &frame, now_unix_ms())
+                        .map(|frames| feed.extend(frames))
+                }
+                write => apply_write(&transaction, write, &self.extra_channels, now_unix()),
+            };
+            if let Err(error) = result {
                 warn!(%error, "web database write failed");
             }
         }
         transaction.commit()?;
+        drop(connection);
+        for frame in feed {
+            // No receiver (AVR off, nobody connected) is fine.
+            let _ = self.adsb_feed.send(frame);
+        }
         Ok(())
     }
 
-    /// Mesh-wide statistics. They scan the whole packet history, so on a large
-    /// database (computing took at least [`STATS_CACHE_MIN_MS`]) a result is
-    /// reused for [`STATS_CACHE_SECS`]: the UI polls every few seconds. Small
-    /// databases are always answered fresh.
-    pub fn query_stats(&self) -> Result<Stats> {
-        {
-            let cache = self.stats_cache.lock().unwrap_or_else(|error| error.into_inner());
-            if let Some((at, stats)) = cache.as_ref() {
-                if at.elapsed().as_secs() < STATS_CACHE_SECS {
-                    return Ok(stats.clone());
-                }
+    /// Where ADS-B positions are decoded from when the receiving node has
+    /// no position of its own (`[adsb] reference_latitude/longitude`).
+    pub fn set_adsb_reference(&self, reference: Option<(f64, f64)>) {
+        self.adsb
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .reference = reference;
+    }
+
+    /// Every ADS-B frame as it is stored.
+    pub fn subscribe_adsb(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::adsb_db::AdsbFeedFrame> {
+        self.adsb_feed.subscribe()
+    }
+
+    /// Aircraft heard within `max_age` seconds, newest first, with trails.
+    pub fn query_adsb_aircraft(&self, max_age: i64) -> Result<Vec<crate::adsb_db::AdsbAircraft>> {
+        let connection = self.reader();
+        crate::adsb_db::query_aircraft(&connection, now_unix() - max_age)
+    }
+
+    /// Newest ADS-B frames, of one aircraft or all.
+    pub fn query_adsb_frames(
+        &self,
+        icao: Option<u32>,
+        limit: usize,
+    ) -> Result<Vec<crate::adsb_db::AdsbFrameRow>> {
+        let connection = self.reader();
+        crate::adsb_db::query_frames(&connection, icao, limit)
+    }
+
+    pub fn query_adsb_stats(&self) -> Result<crate::adsb_db::AdsbStats> {
+        let connection = self.reader();
+        crate::adsb_db::query_stats(&connection, now_unix())
+    }
+
+    /// Delete ADS-B frames and tracks older than `hours`, and aircraft not
+    /// heard for `days`. 0 keeps them.
+    pub fn cleanup_adsb(&self, hours: u64, days: u64) -> Result<usize> {
+        let mut removed = 0;
+        loop {
+            let deleted = {
+                let connection = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+                crate::adsb_db::cleanup(&connection, now_unix(), hours, days, CLEANUP_CHUNK)?
+            };
+            removed += deleted;
+            // Each call deletes at most one chunk per table.
+            if deleted < CLEANUP_CHUNK {
+                break;
             }
         }
-        let started = std::time::Instant::now();
+        Ok(removed)
+    }
+
+    /// Mesh-wide statistics. They scan the whole packet history (~0.7 s on a
+    /// week); the server caches the answer (see `swr`).
+    pub fn query_stats(&self) -> Result<Stats> {
         let connection = self.reader();
-        let fresh = stats(&connection)?;
-        let slow = started.elapsed().as_millis() >= STATS_CACHE_MIN_MS;
-        *self.stats_cache.lock().unwrap_or_else(|error| error.into_inner()) =
-            slow.then(|| (std::time::Instant::now(), fresh.clone()));
-        Ok(fresh)
+        stats(&connection)
     }
 
     /// Senders on one channel of the Channels tab, busiest first.
@@ -375,6 +443,19 @@ impl Database {
     }
 
     /// Activity summary of one raw feed: 1 = MeshCore, 2 = Reticulum.
+    /// `kind` 0 is Meshtastic packets, 1 MeshCore and 2 Reticulum frames,
+    /// over the last 24 hours in hour buckets.
+    pub fn query_hourly_breakdown(&self, kind: i64) -> Result<HourlyBreakdown> {
+        self.query_breakdown(kind, BreakdownWindow::last_day(now_unix()))
+    }
+
+    /// [`Self::query_hourly_breakdown`] over any window (see
+    /// [`BreakdownWindow::new`]).
+    pub fn query_breakdown(&self, kind: i64, window: BreakdownWindow) -> Result<HourlyBreakdown> {
+        let connection = self.reader();
+        hourly_breakdown(&connection, kind, &self.meshcore, window)
+    }
+
     pub fn query_jraw_stats(&self, kind: i64) -> Result<JrawStats> {
         let connection = self.reader();
         jraw_stats(&connection, kind, &self.meshcore, now_unix())
@@ -569,9 +650,13 @@ impl Database {
         recent_receptions(&connection, limit)
     }
 
-    pub fn query_reception_matrix(&self, limit: usize) -> Result<ReceptionMatrix> {
+    pub fn query_reception_matrix(
+        &self,
+        networks: MatrixNetworks,
+        limit: usize,
+    ) -> Result<ReceptionMatrix> {
         let connection = self.reader();
-        reception_matrix(&connection, limit)
+        reception_matrix_for(&connection, networks, limit, &self.meshcore)
     }
 
     pub fn query_node_receptions(&self, from_num: i64, limit: usize) -> Result<Vec<Reception>> {
@@ -885,6 +970,9 @@ CREATE TABLE IF NOT EXISTS node_sf (
 "#,
         )
         .context("failed to initialise the SQLite schema")?;
+    connection
+        .execute_batch(crate::adsb_db::SCHEMA)
+        .context("failed to initialise the ADS-B tables")?;
 
     // Version 1 databases predate the Nexus diagnostics columns.
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -3466,6 +3554,371 @@ fn jraw_stats(
     })
 }
 
+/// Named series per breakdown chart; the rest is folded into one "other".
+const BREAKDOWN_SERIES: usize = 9;
+
+/// Bucket sizes a breakdown may use, smallest first.
+const BREAKDOWN_STEPS: [i64; 14] = [
+    60, 120, 300, 600, 900, 1_800, 3_600, 7_200, 10_800, 21_600, 43_200, 86_400, 172_800, 604_800,
+];
+/// Shortest and longest window a breakdown covers (5 minutes, 90 days).
+pub const BREAKDOWN_RANGE_SECS: std::ops::RangeInclusive<i64> = 300..=90 * 86_400;
+/// Fewest and most buckets a caller may ask for.
+pub const BREAKDOWN_BUCKETS: std::ops::RangeInclusive<usize> = 6..=400;
+
+/// The time span of a breakdown: `count` buckets of `step` seconds from
+/// `start`. Buckets are aligned to local time (`offset` seconds east of UTC),
+/// so day buckets start at local midnight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BreakdownWindow {
+    pub start: i64,
+    pub step: i64,
+    pub count: usize,
+    pub offset: i64,
+}
+
+impl BreakdownWindow {
+    /// `range` seconds ending at `end`, in the smallest step that needs at
+    /// most `max_buckets` buckets. The last bucket is the one holding `end`.
+    pub fn new(range: i64, end: i64, max_buckets: usize, offset: i64) -> Self {
+        let range = range.clamp(*BREAKDOWN_RANGE_SECS.start(), *BREAKDOWN_RANGE_SECS.end());
+        let max_buckets = max_buckets.clamp(*BREAKDOWN_BUCKETS.start(), *BREAKDOWN_BUCKETS.end());
+        let step = BREAKDOWN_STEPS
+            .iter()
+            .copied()
+            .find(|step| (range + step - 1) / step <= max_buckets as i64)
+            .unwrap_or(BREAKDOWN_STEPS[BREAKDOWN_STEPS.len() - 1]);
+        let count = ((range + step - 1) / step).max(1) as usize;
+        let last = (end + offset).div_euclid(step) * step - offset;
+        Self {
+            start: last - (count as i64 - 1) * step,
+            step,
+            count,
+            offset,
+        }
+    }
+
+    /// The last 24 hours in hour buckets, aligned to UTC.
+    pub fn last_day(now: i64) -> Self {
+        Self::new(86_400, now, 24, 0)
+    }
+
+    /// End of the last bucket (exclusive).
+    pub fn end(&self) -> i64 {
+        self.start + self.count as i64 * self.step
+    }
+
+    pub fn slots(&self) -> Vec<i64> {
+        (0..self.count as i64)
+            .map(|index| self.start + index * self.step)
+            .collect()
+    }
+
+    /// Bucket index of a bucket start as the SQL bucket expression returns it.
+    fn slot(&self, bucket: i64) -> Option<usize> {
+        let slot = usize::try_from((bucket - self.start).div_euclid(self.step)).ok()?;
+        (slot < self.count).then_some(slot)
+    }
+}
+
+/// Collects `(slot, label, order, count)` rows into one stacked chart.
+struct BreakdownBuilder {
+    key: &'static str,
+    title: &'static str,
+    note: &'static str,
+    slots: usize,
+    /// label -> (order, count per slot)
+    series: HashMap<String, (i64, Vec<i64>)>,
+}
+
+impl BreakdownBuilder {
+    fn new(key: &'static str, title: &'static str, note: &'static str, slots: usize) -> Self {
+        Self {
+            key,
+            title,
+            note,
+            slots,
+            series: HashMap::new(),
+        }
+    }
+
+    /// Add `count` to `label` in slot `slot` (0 = oldest).
+    /// `order` ranks series that have a natural order (hops); 0 otherwise.
+    fn add(&mut self, slot: usize, label: String, order: i64, count: i64) {
+        let slots = self.slots;
+        let entry = self
+            .series
+            .entry(label)
+            .or_insert_with(|| (order, vec![0; slots]));
+        entry.1[slot] += count;
+    }
+
+    fn build(self) -> BreakdownChart {
+        let mut series: Vec<BreakdownSeries> = self
+            .series
+            .into_iter()
+            .map(|(label, (order, counts))| BreakdownSeries {
+                total: counts.iter().sum(),
+                label,
+                order,
+                counts,
+                other: false,
+            })
+            .filter(|series| series.total > 0)
+            .collect();
+        series.sort_by(|left, right| {
+            right
+                .total
+                .cmp(&left.total)
+                .then_with(|| left.label.cmp(&right.label))
+        });
+        if series.len() > BREAKDOWN_SERIES {
+            let rest = series.split_off(BREAKDOWN_SERIES - 1);
+            let mut counts = vec![0; self.slots];
+            for item in &rest {
+                for (slot, count) in item.counts.iter().enumerate() {
+                    counts[slot] += count;
+                }
+            }
+            series.push(BreakdownSeries {
+                label: format!("{} others", rest.len()),
+                total: counts.iter().sum(),
+                order: i64::MAX,
+                counts,
+                other: true,
+            });
+        }
+        // Series with a natural order (hops) keep it; the rest stay busiest first.
+        series.sort_by_key(|series| series.order);
+        BreakdownChart {
+            key: self.key,
+            title: self.title.to_owned(),
+            note: self.note.to_owned(),
+            total: series.iter().map(|series| series.total).sum(),
+            series,
+        }
+    }
+}
+
+/// A Meshtastic channel as the UI names it (see `channelLabel` in app.js).
+fn mesh_channel_label(channel: i64, name: &str) -> String {
+    if channel == 512 {
+        "PKI".to_owned()
+    } else if (256..512).contains(&channel) {
+        format!("Opaque 0x{:02x}", channel - 256)
+    } else if !name.is_empty() {
+        name.to_owned()
+    } else {
+        format!("Channel {channel}")
+    }
+}
+
+/// Packets (Meshtastic) or frames (MeshCore `kind` 1, Reticulum 2) per
+/// bucket of `window`, one stacked chart per property.
+fn hourly_breakdown(
+    connection: &Connection,
+    kind: i64,
+    keys: &MeshCoreKeys,
+    window: BreakdownWindow,
+) -> Result<HourlyBreakdown> {
+    let (since, until, step, offset) = (window.start, window.end(), window.step, window.offset);
+    let slots = window.count;
+    let mut charts = Vec::new();
+    if kind == 0 {
+        let mut channel = BreakdownBuilder::new("channel", "By channel", "", slots);
+        let mut portnum = BreakdownBuilder::new(
+            "portnum",
+            "By packet type",
+            "encrypted ones have no type",
+            slots,
+        );
+        let mut hops = BreakdownBuilder::new(
+            "hops",
+            "By hops",
+            "hops the first copy heard had used",
+            slots,
+        );
+        let mut source = BreakdownBuilder::new("source", "By how it arrived", "", slots);
+        // `+received_at` keeps SQLite off the index (see BREAKDOWN_SCAN_SECS).
+        let column = if until - since > BREAKDOWN_SCAN_SECS { "+received_at" } else { "received_at" };
+        let mut statement = connection.prepare_cached(&format!(
+            "SELECT ((received_at + ?4) / ?3) * ?3 - ?4, channel, channel_name, portnum, source,
+                    via_mqtt, hop_start, hop_limit, COUNT(*)
+             FROM packets WHERE transport <> 0 AND {column} >= ?1 AND {column} < ?2
+             GROUP BY 1, 2, 3, 4, 5, 6, 7, 8"
+        ))?;
+        let mut rows = statement.query(params![since, until, step, offset])?;
+        while let Some(row) = rows.next()? {
+            let Some(slot) = window.slot(row.get(0)?) else {
+                continue;
+            };
+            let count: i64 = row.get(8)?;
+            let channel_name: String = row.get(2)?;
+            channel.add(slot, mesh_channel_label(row.get(1)?, &channel_name), 0, count);
+            let port = row
+                .get::<_, Option<i64>>(3)?
+                .map_or_else(|| "encrypted".to_owned(), portnum_label);
+            portnum.add(slot, port, 0, count);
+            let (hop_start, hop_limit): (Option<i64>, Option<i64>) = (row.get(6)?, row.get(7)?);
+            let (label, order) = match (hop_start, hop_limit) {
+                (Some(start), Some(limit)) if start >= limit && start > 0 => match start - limit {
+                    0 => ("direct (0 hops)".to_owned(), 0),
+                    1 => ("1 hop".to_owned(), 1),
+                    used => (format!("{used} hops"), used),
+                },
+                _ => ("unknown".to_owned(), 100),
+            };
+            hops.add(slot, label, order, count);
+            let arrived = match (row.get::<_, String>(4)?.as_str(), row.get::<_, i64>(5)? != 0) {
+                ("mqtt", _) => "MQTT broker",
+                ("client", _) => "client app",
+                (_, true) => "LoRa, via_mqtt flag set",
+                _ => "LoRa",
+            };
+            source.add(slot, arrived.to_owned(), 0, count);
+        }
+        charts.extend([channel.build(), portnum.build(), hops.build(), source.build()]);
+    } else if kind == BREAKDOWN_ADSB {
+        // ADS-B frames (OxiMesh JRAW type 3), one row per frame.
+        let mut message = BreakdownBuilder::new("message", "By message", "every frame", slots);
+        let mut status = BreakdownBuilder::new(
+            "status",
+            "By status",
+            "crc, not_adsb and bad_batch are bad data",
+            slots,
+        );
+        let mut gateway = BreakdownBuilder::new("gateway", "By receiver", "every frame", slots);
+        let mut statement = connection.prepare_cached(
+            "SELECT ((f.received_at + ?4) / ?3) * ?3 - ?4, f.type_code, f.status,
+                    COALESCE(NULLIF(n.long_name, ''), NULLIF(n.short_name, ''),
+                             printf('!%08x', f.gateway)),
+                    f.source, COUNT(*)
+             FROM adsb_frames f LEFT JOIN nodes n ON n.num = f.gateway
+             WHERE f.received_at >= ?1 AND f.received_at < ?2
+             GROUP BY 1, 2, 3, f.gateway, 5",
+        )?;
+        let mut rows = statement.query(params![since, until, step, offset])?;
+        while let Some(row) = rows.next()? {
+            let Some(slot) = window.slot(row.get(0)?) else {
+                continue;
+            };
+            let count: i64 = row.get(5)?;
+            let (label, order) = match row.get::<_, Option<i64>>(1)? {
+                Some(1..=4) => ("identification", 0),
+                Some(5..=8) => ("surface position", 1),
+                Some(9..=18) => ("airborne position", 2),
+                Some(19) => ("velocity", 3),
+                Some(20..=22) => ("airborne position (GNSS alt)", 4),
+                Some(28) => ("status / squawk", 5),
+                Some(_) => ("other ADS-B", 6),
+                None => ("not ADS-B", 7),
+            };
+            message.add(slot, label.to_owned(), order, count);
+            status.add(slot, row.get(2)?, 0, count);
+            let name: String = row.get(3)?;
+            let label = match row.get::<_, String>(4)?.as_str() {
+                "mqtt" => format!("{name} (MQTT)"),
+                _ => name,
+            };
+            gateway.add(slot, label, 0, count);
+        }
+        charts.extend([message.build(), status.build(), gateway.build()]);
+    } else {
+        let meshcore = kind == 1;
+        let (first_title, second_title) = if meshcore {
+            ("By payload type", "By route")
+        } else {
+            ("By packet type", "By context")
+        };
+        let mut first = BreakdownBuilder::new("payload", first_title, "every copy", slots);
+        let mut second = BreakdownBuilder::new("route", second_title, "every copy", slots);
+        let mut gateway = BreakdownBuilder::new("gateway", "By gateway", "every copy", slots);
+        let mut statement = connection.prepare_cached(
+            "SELECT ((r.received_at + ?5) / ?4) * ?4 - ?5,
+                    COALESCE(r.payload_name, 'unparsed'), COALESCE(r.route_name, 'unparsed'),
+                    COALESCE(NULLIF(n.long_name, ''), NULLIF(n.short_name, ''),
+                             printf('!%08x', r.gateway)),
+                    r.source, COUNT(*)
+             FROM raw_frames r LEFT JOIN nodes n ON n.num = r.gateway
+             WHERE r.kind = ?1 AND r.received_at >= ?2 AND r.received_at < ?3
+             GROUP BY 1, 2, 3, r.gateway, 5",
+        )?;
+        let mut rows = statement.query(params![kind, since, until, step, offset])?;
+        while let Some(row) = rows.next()? {
+            let Some(slot) = window.slot(row.get(0)?) else {
+                continue;
+            };
+            let count: i64 = row.get(5)?;
+            let (payload, route): (String, String) = (row.get(1)?, row.get(2)?);
+            // Reticulum stores the packet type as the route and the context
+            // as the payload; show the packet type first.
+            let (a, b) = if meshcore { (payload, route) } else { (route, payload) };
+            first.add(slot, a, 0, count);
+            second.add(slot, b, 0, count);
+            let name: String = row.get(3)?;
+            let label = match row.get::<_, String>(4)?.as_str() {
+                "mqtt" => format!("{name} (MQTT)"),
+                _ => name,
+            };
+            gateway.add(slot, label, 0, count);
+        }
+        charts.push(first.build());
+        if meshcore {
+            // Group frames are opened with the known keys to name their channel.
+            let mut channel = BreakdownBuilder::new(
+                "channel",
+                "By channel",
+                "group frames only, every copy",
+                slots,
+            );
+            let mut statement = connection.prepare_cached(
+                "SELECT ((received_at + ?4) / ?3) * ?3 - ?4, frame FROM raw_frames
+                 WHERE kind = 1 AND received_at >= ?1 AND received_at < ?2
+                   AND payload_type IN (5, 6)",
+            )?;
+            let mut rows = statement.query(params![since, until, step, offset])?;
+            while let Some(row) = rows.next()? {
+                let Some(slot) = window.slot(row.get(0)?) else {
+                    continue;
+                };
+                let frame: Vec<u8> = row.get(1)?;
+                let Some(info) = parse_meshcore_frame(&frame) else {
+                    continue;
+                };
+                let payload = info.payload(&frame);
+                let label = match keys.decrypt_group(info.payload_type, payload) {
+                    Some(group) => group.channel,
+                    None => format!("0x{:02x} (no key)", info.channel_hash.unwrap_or_default()),
+                };
+                channel.add(slot, label, 0, 1);
+            }
+            charts.push(channel.build());
+        }
+        charts.push(second.build());
+        charts.push(gateway.build());
+    }
+    // Every packet or frame is in the first chart (MeshCore channels are
+    // group frames only), so its stacks are the totals.
+    let mut totals = vec![0; slots];
+    if let Some(first) = charts.first() {
+        for series in &first.series {
+            for (slot, count) in series.counts.iter().enumerate() {
+                totals[slot] += count;
+            }
+        }
+    }
+    Ok(HourlyBreakdown {
+        kind,
+        unit: if kind == 0 { "packets" } else { "frames" },
+        start: window.start,
+        end: window.end(),
+        step: window.step,
+        slots: window.slots(),
+        totals,
+        charts,
+    })
+}
+
 const RECEPTION_COLUMNS: &str = "id, packet_id, from_num, to_num, relay_node, channel,
     receiver, source, via_mqtt, rx_time, rx_snr, rx_rssi, rx_frequency_error,
     rx_coding_rate, hop_limit, hop_start, received_at, channel_name, decrypted, rx_sf_tier";
@@ -3539,6 +3992,12 @@ fn reception_matrix(connection: &Connection, limit: usize) -> Result<ReceptionMa
         )?;
         let rows = statement.query_map(params![limit], |row| {
             Ok(MatrixPacket {
+                network: "meshtastic",
+                from_label: None,
+                type_label: None,
+                channel_label: None,
+                destination: None,
+                packet_hash: None,
                 packet_id: row.get(0)?,
                 from_num: row.get(1)?,
                 to_num: row.get(2)?,
@@ -3593,6 +4052,8 @@ fn reception_matrix(connection: &Connection, limit: usize) -> Result<ReceptionMa
                 hop_limit: row.get(10)?,
                 relay_node: row.get(11)?,
                 via_mqtt: row.get::<_, i64>(12)? != 0,
+                hops: None,
+                last_hop: None,
             });
         }
     }
@@ -3606,11 +4067,18 @@ fn reception_matrix(connection: &Connection, limit: usize) -> Result<ReceptionMa
             heard.entry(row?).or_default();
         }
     }
+    Ok(ReceptionMatrix {
+        receivers: sorted_receivers(heard),
+        packets,
+    })
+}
+
+/// Matrix columns: own radios first, then the receivers that heard the most.
+fn sorted_receivers(heard: HashMap<(String, String), i64>) -> Vec<MatrixReceiver> {
     let mut receivers: Vec<MatrixReceiver> = heard
         .into_iter()
         .map(|((receiver, source), packets)| MatrixReceiver { receiver, source, packets })
         .collect();
-    // Own radios first, then the receivers that heard the most.
     receivers.sort_by(|left, right| {
         (left.source != "physical")
             .cmp(&(right.source != "physical"))
@@ -3618,8 +4086,324 @@ fn reception_matrix(connection: &Connection, limit: usize) -> Result<ReceptionMa
             .then(left.receiver.cmp(&right.receiver))
             .then(left.source.cmp(&right.source))
     });
-    Ok(ReceptionMatrix { receivers, packets })
+    receivers
 }
+
+/// Which networks a reception matrix shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatrixNetworks {
+    pub meshtastic: bool,
+    pub meshcore: bool,
+    pub reticulum: bool,
+}
+
+impl Default for MatrixNetworks {
+    fn default() -> Self {
+        Self {
+            meshtastic: true,
+            meshcore: false,
+            reticulum: false,
+        }
+    }
+}
+
+impl MatrixNetworks {
+    /// Parse a comma-separated list such as `meshtastic,meshcore`; unknown
+    /// names are ignored and an empty list means Meshtastic only.
+    pub fn parse(list: &str) -> Self {
+        let mut out = Self {
+            meshtastic: false,
+            meshcore: false,
+            reticulum: false,
+        };
+        for name in list.split(',').map(str::trim) {
+            match name {
+                "meshtastic" | "mt" => out.meshtastic = true,
+                "meshcore" | "mc" => out.meshcore = true,
+                "reticulum" | "rnode" => out.reticulum = true,
+                _ => {}
+            }
+        }
+        if out == (Self { meshtastic: false, meshcore: false, reticulum: false }) {
+            return Self::default();
+        }
+        out
+    }
+}
+
+/// The newest packets of every selected network, merged newest first. A
+/// receiver (a Nexus gateway hears both Meshtastic and raw frames) keeps one
+/// column across networks.
+fn reception_matrix_for(
+    connection: &Connection,
+    networks: MatrixNetworks,
+    limit: usize,
+    keys: &MeshCoreKeys,
+) -> Result<ReceptionMatrix> {
+    let limit = limit.clamp(1, 500);
+    let mut parts = Vec::new();
+    if networks.meshtastic {
+        parts.push(reception_matrix(connection, limit)?);
+    }
+    if networks.meshcore {
+        parts.push(meshcore_matrix(connection, limit, keys)?);
+    }
+    if networks.reticulum {
+        parts.push(reticulum_matrix(connection, limit)?);
+    }
+    if parts.len() == 1 {
+        return Ok(parts.remove(0));
+    }
+
+    let mut columns: HashSet<(String, String)> = HashSet::new();
+    let mut packets = Vec::new();
+    for part in parts {
+        columns.extend(part.receivers.into_iter().map(|r| (r.receiver, r.source)));
+        packets.extend(part.packets);
+    }
+    // Newest first; the sort is stable, so ties keep each network's order.
+    packets.sort_by_key(|packet| std::cmp::Reverse(packet.received_at));
+    packets.truncate(limit);
+    let mut heard: HashMap<(String, String), i64> =
+        columns.into_iter().map(|column| (column, 0)).collect();
+    for packet in &packets {
+        let own = (packet.network == "meshtastic").then(|| format!("!{:08x}", packet.from_num as u32));
+        for cell in &packet.cells {
+            *heard
+                .entry((cell.receiver.clone(), cell.source.clone()))
+                .or_default() += i64::from(own.as_deref() != Some(cell.receiver.as_str()));
+        }
+    }
+    Ok(ReceptionMatrix {
+        receivers: sorted_receivers(heard),
+        packets,
+    })
+}
+
+/// One matrix row per MeshCore packet, from the grouped packet listing.
+fn meshcore_matrix(
+    connection: &Connection,
+    limit: usize,
+    keys: &MeshCoreKeys,
+) -> Result<ReceptionMatrix> {
+    let filter = RawFilter {
+        kind: Some(1),
+        group: true,
+        ..RawFilter::default()
+    };
+    let frames = meshcore_packets(connection, &filter, limit, keys)?;
+    let mut heard: HashMap<(String, String), i64> = HashMap::new();
+    let mut packets = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let from_label = frame
+            .node_name
+            .clone()
+            .or_else(|| {
+                frame
+                    .sender
+                    .as_ref()
+                    .map(|sender| match (sender.candidates, sender.names.first()) {
+                        (1, Some(name)) => name.clone(),
+                        _ => sender.hash.clone(),
+                    })
+            })
+            .or_else(|| frame.sender_hash.clone());
+        let channel_label = frame.channel_name.clone().or_else(|| {
+            frame
+                .channel_hash
+                .map(|hash| format!("0x{:02x} (no key)", hash as u8))
+        });
+        let mut cells: Vec<MatrixCell> = Vec::new();
+        for copy in &frame.receptions {
+            if let Some(cell) = cells
+                .iter_mut()
+                .find(|cell| cell.receiver == copy.gateway_id && cell.source == copy.source)
+            {
+                cell.copies += 1;
+                continue;
+            }
+            *heard
+                .entry((copy.gateway_id.clone(), copy.source.clone()))
+                .or_default() += 1;
+            cells.push(MatrixCell {
+                receiver: copy.gateway_id.clone(),
+                source: copy.source.clone(),
+                copies: 1,
+                received_at: copy.received_at,
+                rx_time: copy.rx_time,
+                rx_snr: copy.rx_snr,
+                rx_rssi: copy.rx_rssi,
+                diagnostics: copy.diagnostics.clone(),
+                hop_start: None,
+                hop_limit: None,
+                relay_node: 0,
+                via_mqtt: copy.source == "mqtt",
+                // A TRACE path lists the route asked for, not the hops taken.
+                hops: copy.trace.is_empty().then_some(copy.path.len() as i64),
+                last_hop: copy.last_hop.clone(),
+            });
+        }
+        packets.push(MatrixPacket {
+            network: "meshcore",
+            from_label,
+            type_label: frame.payload_name.clone(),
+            channel_label,
+            destination: None,
+            packet_hash: frame.packet_hash.clone(),
+            packet_id: frame.id,
+            from_num: 0,
+            to_num: 0,
+            portnum: None,
+            portnum_name: None,
+            channel: 0,
+            channel_name: String::new(),
+            decrypted: frame.decrypted,
+            received_at: frame.received_at,
+            cells,
+        });
+    }
+    raw_receivers_since(connection, 1, &packets, &mut heard)?;
+    Ok(ReceptionMatrix {
+        receivers: sorted_receivers(heard),
+        packets,
+    })
+}
+
+/// Every raw-feed gateway heard since the oldest packet shown gets a column.
+fn raw_receivers_since(
+    connection: &Connection,
+    kind: i64,
+    packets: &[MatrixPacket],
+    heard: &mut HashMap<(String, String), i64>,
+) -> Result<()> {
+    let Some(oldest) = packets.iter().map(|packet| packet.received_at).min() else {
+        return Ok(());
+    };
+    let mut statement = connection.prepare_cached(
+        "SELECT DISTINCT gateway, source FROM raw_frames WHERE kind = ?1 AND received_at >= ?2",
+    )?;
+    let rows = statement.query_map(params![kind, oldest], |row| {
+        Ok((format!("!{:08x}", row.get::<_, i64>(0)? as u32), row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        heard.entry(row?).or_default();
+    }
+    Ok(())
+}
+
+/// One matrix row per Reticulum packet. Nothing stores a Reticulum packet
+/// hash, so the newest frames are read and their copies grouped by the hash
+/// RNS itself uses ([`reticulum_packet_hash`]).
+fn reticulum_matrix(connection: &Connection, limit: usize) -> Result<ReceptionMatrix> {
+    let scan = (limit as i64 * 16).min(RAW_FILTER_SCAN);
+    let mut statement = connection.prepare_cached(
+        "SELECT id, gateway, source, frame, rx_time, rx_snr, rx_rssi,
+                frequency_error, coding_rate, sf_tier, received_at
+         FROM raw_frames WHERE kind = 2 ORDER BY id DESC LIMIT ?1",
+    )?;
+    let mut rows = statement.query(params![scan])?;
+    // Read newest first; each packet is keyed by its hash (or its own id
+    // when the frame is too short to hash).
+    let mut order: Vec<Vec<u8>> = Vec::new();
+    let mut groups: HashMap<Vec<u8>, Vec<(i64, MatrixCell, Option<ReticulumInfo>)>> =
+        HashMap::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let frame: Vec<u8> = row.get(3)?;
+        let key = reticulum_packet_hash(&frame)
+            .map(|hash| hash.to_vec())
+            .unwrap_or_else(|| id.to_be_bytes().to_vec());
+        let info = parse_reticulum_frame(&frame);
+        let source: String = row.get(2)?;
+        let cell = MatrixCell {
+            receiver: format!("!{:08x}", row.get::<_, i64>(1)? as u32),
+            via_mqtt: source == "mqtt",
+            source,
+            copies: 1,
+            received_at: row.get(10)?,
+            rx_time: row.get(4)?,
+            rx_snr: row.get(5)?,
+            rx_rssi: row.get(6)?,
+            diagnostics: RxDiagnostics::from_row(row, 7)?,
+            hop_start: None,
+            hop_limit: None,
+            relay_node: 0,
+            hops: info.as_ref().map(|info| i64::from(info.hops)),
+            last_hop: None,
+        };
+        let group = groups.entry(key.clone()).or_default();
+        if group.is_empty() {
+            order.push(key);
+        }
+        group.push((id, cell, info));
+    }
+
+    let mut packets = Vec::new();
+    for key in order {
+        let Some(mut copies) = groups.remove(&key) else {
+            continue;
+        };
+        // Oldest copy first: it stands for the packet and wins its cell.
+        copies.reverse();
+        let (first_id, first_cell, first_info) = &copies[0];
+        let received_at = first_cell.received_at;
+        let first_id = *first_id;
+        let info = first_info.clone();
+        let mut cells: Vec<MatrixCell> = Vec::new();
+        for (_, cell, _) in copies {
+            if let Some(existing) = cells
+                .iter_mut()
+                .find(|existing| existing.receiver == cell.receiver && existing.source == cell.source)
+            {
+                existing.copies += 1;
+                continue;
+            }
+            cells.push(cell);
+        }
+        let type_label = info.as_ref().map(|info| {
+            let packet_type = reticulum_packet_type_name(info.packet_type);
+            match info.context {
+                0 => packet_type.to_owned(),
+                context => format!("{packet_type} · {}", reticulum_context_name(context)),
+            }
+        });
+        packets.push(MatrixPacket {
+            network: "reticulum",
+            from_label: info.as_ref().and_then(|info| info.node_name.clone()),
+            type_label,
+            channel_label: None,
+            destination: info.as_ref().map(|info| info.destination_hash.clone()),
+            packet_hash: (key.len() == 8).then(|| hex(&key)),
+            packet_id: first_id,
+            from_num: 0,
+            to_num: 0,
+            portnum: None,
+            portnum_name: None,
+            channel: 0,
+            channel_name: String::new(),
+            decrypted: false,
+            received_at,
+            cells,
+        });
+    }
+    // Newest first by when each packet was first heard.
+    packets.sort_by_key(|packet| std::cmp::Reverse(packet.packet_id));
+    packets.truncate(limit.clamp(1, 500));
+    let mut heard: HashMap<(String, String), i64> = HashMap::new();
+    raw_receivers_since(connection, 2, &packets, &mut heard)?;
+    for packet in &packets {
+        for cell in &packet.cells {
+            *heard
+                .entry((cell.receiver.clone(), cell.source.clone()))
+                .or_default() += 1;
+        }
+    }
+    Ok(ReceptionMatrix {
+        receivers: sorted_receivers(heard),
+        packets,
+    })
+}
+
 
 fn node_receptions(connection: &Connection, from_num: i64, limit: usize) -> Result<Vec<Reception>> {
     let limit = limit.clamp(1, 2000) as i64;
@@ -4863,6 +5647,7 @@ fn frame_reception(frame: &RawFrame) -> FrameReception {
     FrameReception {
         id: frame.id,
         received_at: frame.received_at,
+        rx_time: frame.rx_time,
         gateway_id: frame.gateway_id.clone(),
         source: frame.source.clone(),
         rx_snr: frame.rx_snr,
@@ -5220,6 +6005,45 @@ pub struct Totals {
     pub decrypted: i64,
 }
 
+/// Counts per time bucket split by one property per chart
+/// (`/api/hourly-breakdown`).
+#[derive(Debug, Clone, Serialize)]
+pub struct HourlyBreakdown {
+    /// 0 Meshtastic packets, 1 MeshCore frames, 2 Reticulum frames.
+    pub kind: i64,
+    pub unit: &'static str,
+    /// Window covered: `start` to `end` (exclusive), in `step`-second buckets.
+    pub start: i64,
+    pub end: i64,
+    pub step: i64,
+    /// Start of each bucket, oldest first.
+    pub slots: Vec<i64>,
+    /// Packets or frames per bucket, every property together.
+    pub totals: Vec<i64>,
+    pub charts: Vec<BreakdownChart>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BreakdownChart {
+    pub key: &'static str,
+    pub title: String,
+    pub note: String,
+    pub total: i64,
+    /// Drawn bottom to top; `counts` lines up with [`HourlyBreakdown::slots`].
+    pub series: Vec<BreakdownSeries>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BreakdownSeries {
+    pub label: String,
+    pub total: i64,
+    pub counts: Vec<i64>,
+    /// The folded remainder of the smaller series.
+    pub other: bool,
+    #[serde(skip)]
+    order: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HourBucket {
     pub hour_start: i64,
@@ -5454,8 +6278,28 @@ pub struct MatrixReceiver {
     pub packets: i64,
 }
 
+/// One matrix row. Meshtastic rows fill the packet fields; MeshCore and
+/// Reticulum rows (`network`) describe themselves with the `*_label` fields
+/// instead and use the first copy's `raw_frames` id as `packet_id`.
 #[derive(Debug, Clone, Serialize)]
 pub struct MatrixPacket {
+    /// `meshtastic`, `meshcore` or `reticulum`.
+    pub network: &'static str,
+    /// Sender name or hash (MeshCore, Reticulum).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_label: Option<String>,
+    /// Payload type (MeshCore) or packet type and context (Reticulum).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_label: Option<String>,
+    /// Group channel (MeshCore), or its hash when no key opens it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_label: Option<String>,
+    /// Destination hash (Reticulum).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    /// Identity shared by every copy (MeshCore, Reticulum), hex.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packet_hash: Option<String>,
     pub packet_id: i64,
     pub from_num: i64,
     pub to_num: i64,
@@ -5484,8 +6328,15 @@ pub struct MatrixCell {
     pub diagnostics: RxDiagnostics,
     pub hop_start: Option<i64>,
     pub hop_limit: Option<i64>,
+    /// Last byte of the Meshtastic node that relayed this copy (0: none).
     pub relay_node: i64,
     pub via_mqtt: bool,
+    /// Hops this copy travelled (MeshCore path length, Reticulum hops byte).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hops: Option<i64>,
+    /// The MeshCore node that transmitted this copy, when the frame tells.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_hop: Option<LastHopMatch>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5754,6 +6605,8 @@ pub struct LastHopMatch {
 pub struct FrameReception {
     pub id: i64,
     pub received_at: i64,
+    /// The gateway's own clock when it heard this copy.
+    pub rx_time: i64,
     pub gateway_id: String,
     pub source: String,
     pub rx_snr: Option<f64>,
@@ -6250,7 +7103,7 @@ mod tests {
         // Node 42 reporting its own packet: a cell, but not counted as heard.
         db.apply(reception(2, 0.0, DbSource::Physical, "!0000002a")).unwrap();
 
-        let matrix = db.query_reception_matrix(10).unwrap();
+        let matrix = db.query_reception_matrix(MatrixNetworks::default(), 10).unwrap();
         assert_eq!(
             matrix.receivers,
             vec![
@@ -6289,7 +7142,7 @@ mod tests {
 
         let json = serde_json::to_value(lora).unwrap();
         assert_eq!(json["rx_sf_tier"], 0x0B);
-        assert!(db.query_reception_matrix(10).is_ok());
+        assert!(db.query_reception_matrix(MatrixNetworks::default(), 10).is_ok());
     }
 
     #[test]
@@ -6888,6 +7741,128 @@ mod tests {
         assert_eq!(db.query_nodes().unwrap().len(), 1);
     }
 
+    fn adsb_batch(gateway: u32, entries: &[(u16, i8, &str)]) -> DbWrite {
+        let mut frame = Vec::new();
+        for (offset, rssi, hex) in entries {
+            frame.extend_from_slice(&offset.to_le_bytes());
+            frame.push(*rssi as u8);
+            for index in 0..14 {
+                frame.push(u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap());
+            }
+        }
+        DbWrite::Raw(Box::new(RawTunnelFrame {
+            kind: RawTunnelKind::Adsb,
+            source: RawTunnelSource::Physical,
+            sequence: 1,
+            frame,
+            gateway,
+            channel: 0,
+            rx_time: 0,
+            rssi: None,
+            snr: None,
+            frequency_error: None,
+            coding_rate: None,
+            sf_tier: None,
+        }))
+    }
+
+    #[test]
+    fn adsb_batches_become_aircraft_and_keep_bad_frames() {
+        let db = database();
+        // Receiver near the example aircraft (the 1090 Riddle's frames).
+        db.set_adsb_reference(Some((52.3, 4.0)));
+        let mut feed = db.subscribe_adsb();
+        let mut bad = String::from("8D4840D6202CC371C32CE0576098");
+        bad.replace_range(12..13, "F"); // a flipped nibble: parity fails
+        db.apply(adsb_batch(
+            0x1234_abcd,
+            &[
+                (0, -70, "8D4840D6202CC371C32CE0576098"),
+                (100, -71, "8D40621D58C386435CC412692AD6"),
+                (300, -72, "8D40621D58C382D690C8AC2863A7"),
+                (400, -73, &bad),
+                (500, -74, "A0000000000000000000000000000000"),
+            ],
+        ))
+        .unwrap();
+        // The same identification again from a second receiver: stored,
+        // counted once.
+        db.apply(adsb_batch(0x1122_3344, &[(0, -90, "8D4840D6202CC371C32CE0576098")]))
+            .unwrap();
+        // The same receiver hearing the same bytes again is a new message
+        // (aircraft repeat unchanged identification): counted.
+        db.apply(adsb_batch(0x1234_abcd, &[(0, -70, "8D4840D6202CC371C32CE0576098")]))
+            .unwrap();
+        // A batch that is not whole entries.
+        let DbWrite::Raw(mut broken) = adsb_batch(0x1234_abcd, &[(0, -70, "8D4840D6202CC371C32CE0576098")])
+        else {
+            unreachable!()
+        };
+        broken.frame.truncate(10);
+        db.apply(DbWrite::Raw(broken)).unwrap();
+
+        let aircraft = db.query_adsb_aircraft(3600).unwrap();
+        let klm = aircraft.iter().find(|a| a.icao == "4840D6").unwrap();
+        assert_eq!(klm.callsign.as_deref(), Some("KLM1023"));
+        assert_eq!(klm.messages, 2, "the other receiver's copy is not counted, the repeat is");
+        let other = aircraft.iter().find(|a| a.icao == "40621D").unwrap();
+        assert_eq!(other.altitude_ft, Some(38_000));
+        assert_eq!(other.position_quality.as_deref(), Some("global"));
+        let (lat, lon) = (other.latitude.unwrap(), other.longitude.unwrap());
+        assert!((lat - 52.2572).abs() < 0.0001 && (lon - 3.91937).abs() < 0.0001);
+        assert_eq!(other.trail.len(), 2, "receiver-relative fix, then the global one");
+        assert_eq!(aircraft.len(), 2, "bad and non-ADS-B frames make no aircraft");
+
+        let frames = db.query_adsb_frames(None, 50).unwrap();
+        let statuses: Vec<&str> = frames.iter().rev().map(|f| f.status.as_str()).collect();
+        assert_eq!(
+            statuses,
+            ["ok", "ok", "ok", "crc", "not_adsb", "duplicate", "ok", "bad_batch"]
+        );
+        assert_eq!(frames.iter().rev().next().unwrap().rssi, Some(-70));
+        assert!(frames.iter().any(|f| f.summary.contains("KLM1023")));
+
+        let stats = db.query_adsb_stats().unwrap();
+        assert_eq!(stats.frames_hour, 8);
+        assert_eq!(stats.aircraft_hour, 2);
+
+        let chart = db.query_hourly_breakdown(BREAKDOWN_ADSB).unwrap();
+        assert_eq!(chart.totals.iter().sum::<i64>(), 8);
+        let status = chart.charts.iter().find(|c| c.key == "status").unwrap();
+        let crc = status.series.iter().find(|s| s.label == "crc").unwrap();
+        assert_eq!(crc.total, 1, "bad frames are charted, not dropped");
+
+        // Every stored frame reached the feed, the repeat marked as such.
+        let mut fed = Vec::new();
+        while let Ok(frame) = feed.try_recv() {
+            fed.push(frame.first_copy);
+        }
+        assert_eq!(fed, [true, true, true, true, true, false, true]);
+
+        // Cleanup with 0 hours keeps everything; frames from the future of
+        // the cutoff are kept too.
+        assert_eq!(db.cleanup_adsb(0, 0).unwrap(), 0);
+        assert_eq!(db.cleanup_adsb(24, 7).unwrap(), 0);
+        assert_eq!(db.query_adsb_frames(None, 50).unwrap().len(), 8);
+
+        // Age everything by two days: 24 h removes frames and tracks, the
+        // aircraft stay until the 7-day history limit.
+        {
+            let connection = db.conn.lock().unwrap();
+            connection
+                .execute_batch(
+                    "UPDATE adsb_frames SET received_at = received_at - 172800;
+                     UPDATE adsb_positions SET received_at = received_at - 172800;
+                     UPDATE adsb_aircraft SET last_seen = last_seen - 172800;",
+                )
+                .unwrap();
+        }
+        assert_eq!(db.cleanup_adsb(24, 7).unwrap(), 10, "8 frames + 2 track points");
+        assert!(db.query_adsb_frames(None, 50).unwrap().is_empty());
+        assert_eq!(db.query_adsb_aircraft(7 * 86_400).unwrap().len(), 2);
+        assert_eq!(db.cleanup_adsb(24, 1).unwrap(), 2, "now the aircraft go too");
+    }
+
     #[test]
     fn records_reassembled_raw_frames() {
         let db = database();
@@ -6935,6 +7910,276 @@ mod tests {
             coding_rate: Some(1),
             sf_tier: Some(0x1A),
         }))
+    }
+
+    fn reticulum_raw(frame: Vec<u8>, gateway: u32, snr: f32) -> DbWrite {
+        DbWrite::Raw(Box::new(RawTunnelFrame {
+            kind: RawTunnelKind::RNode,
+            source: RawTunnelSource::Physical,
+            sequence: 1,
+            frame,
+            gateway,
+            channel: 0,
+            rx_time: 100,
+            rssi: Some(-90),
+            snr: Some(snr),
+            frequency_error: None,
+            coding_rate: None,
+            sf_tier: None,
+        }))
+    }
+
+    /// A zero-hop Public group text frame, as `path` hashes relayed it.
+    fn meshcore_public_text(path: &[u8], text: &str) -> DbWrite {
+        use muxtastic_core::meshcore::MeshCoreChannel;
+        let mut plain = 1_700_000_123u32.to_le_bytes().to_vec();
+        plain.push(0);
+        plain.extend_from_slice(text.as_bytes());
+        let payload = MeshCoreChannel::public().seal(&plain);
+        let mut frame = vec![(5 << 2) | 1];
+        frame.push(path.len() as u8);
+        frame.extend_from_slice(path);
+        frame.extend_from_slice(&payload);
+        meshcore_raw(frame)
+    }
+
+    #[test]
+    fn matrix_networks_parse_lists() {
+        let all = MatrixNetworks::parse("meshtastic, meshcore,reticulum");
+        assert!(all.meshtastic && all.meshcore && all.reticulum);
+        let core = MatrixNetworks::parse("mc");
+        assert!(!core.meshtastic && core.meshcore && !core.reticulum);
+        assert_eq!(MatrixNetworks::parse(""), MatrixNetworks::default());
+        assert_eq!(MatrixNetworks::parse("bogus"), MatrixNetworks::default());
+    }
+
+    #[test]
+    fn reception_matrix_covers_meshcore_and_reticulum() {
+        let db = database();
+        db.apply(write_reception(
+            text_packet(7, 42, 0, "mt"),
+            None,
+            DbSource::Physical,
+            "!00000001",
+        ))
+        .unwrap();
+        // A MeshCore flood heard twice by one gateway: straight from the
+        // sender, then via repeater 0x20 (named by its advert).
+        db.apply(meshcore_raw(meshcore_advert([0x20, 0x0f], 2, "Rep One")))
+            .unwrap();
+        db.apply(meshcore_public_text(&[], "Ana: hola")).unwrap();
+        db.apply(meshcore_public_text(&[0x20], "Ana: hola")).unwrap();
+        // A Reticulum packet heard directly by one gateway and after a
+        // transport hop by another.
+        let mut direct = vec![0x00, 0];
+        direct.extend_from_slice(&[0xAB; 16]);
+        direct.push(0x00);
+        direct.extend_from_slice(b"payload");
+        let mut relayed = vec![0x50, 1];
+        relayed.extend_from_slice(&[0xCD; 16]);
+        relayed.extend_from_slice(&direct[2..]);
+        db.apply(reticulum_raw(direct, 0x0000_0005, 3.0)).unwrap();
+        db.apply(reticulum_raw(relayed, 0x0000_0006, -2.0)).unwrap();
+
+        let meshcore = db
+            .query_reception_matrix(MatrixNetworks::parse("meshcore"), 10)
+            .unwrap();
+        let text = meshcore
+            .packets
+            .iter()
+            .find(|packet| packet.type_label.as_deref() == Some("GRP_TXT"))
+            .expect("group text row");
+        assert_eq!(text.network, "meshcore");
+        assert_eq!(text.channel_label.as_deref(), Some("Public"));
+        assert!(text.decrypted);
+        assert_eq!(text.cells.len(), 1);
+        let cell = &text.cells[0];
+        assert_eq!(cell.receiver, "!11223344");
+        assert_eq!(cell.copies, 2);
+        assert_eq!(cell.hops, Some(0), "the first copy came straight from the sender");
+        assert_eq!(cell.diagnostics.rx_sf_tier, Some(0x1A));
+        let advert = meshcore
+            .packets
+            .iter()
+            .find(|packet| packet.type_label.as_deref() == Some("ADVERT"))
+            .expect("advert row");
+        assert_eq!(advert.from_label.as_deref(), Some("Rep One"));
+        assert_eq!(
+            meshcore.receivers,
+            vec![MatrixReceiver {
+                receiver: "!11223344".to_owned(),
+                source: "physical".to_owned(),
+                packets: 2,
+            }]
+        );
+
+        let reticulum = db
+            .query_reception_matrix(MatrixNetworks::parse("reticulum"), 10)
+            .unwrap();
+        assert_eq!(reticulum.packets.len(), 1, "both copies are one packet");
+        let packet = &reticulum.packets[0];
+        assert_eq!(packet.network, "reticulum");
+        assert_eq!(packet.type_label.as_deref(), Some("DATA"));
+        assert_eq!(packet.destination.as_deref(), Some("abababababababababababababababab"));
+        let hops: Vec<(String, Option<i64>, Option<f64>)> = packet
+            .cells
+            .iter()
+            .map(|cell| (cell.receiver.clone(), cell.hops, cell.rx_snr))
+            .collect();
+        assert_eq!(
+            hops,
+            vec![
+                ("!00000005".to_owned(), Some(0), Some(3.0)),
+                ("!00000006".to_owned(), Some(1), Some(-2.0)),
+            ]
+        );
+
+        let all = db
+            .query_reception_matrix(MatrixNetworks::parse("meshtastic,meshcore,reticulum"), 10)
+            .unwrap();
+        let mut networks: Vec<&str> = all.packets.iter().map(|packet| packet.network).collect();
+        networks.sort_unstable();
+        networks.dedup();
+        assert_eq!(networks, vec!["meshcore", "meshtastic", "reticulum"]);
+        assert_eq!(all.packets.len(), 4);
+        let columns: HashSet<&str> = all.receivers.iter().map(|r| r.receiver.as_str()).collect();
+        for receiver in ["!00000001", "!11223344", "!00000005", "!00000006"] {
+            assert!(columns.contains(receiver), "{receiver} has a column");
+        }
+        // Raw-only fields stay out of Meshtastic rows.
+        let json = serde_json::to_value(&all).unwrap();
+        let mt = json["packets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|packet| packet["network"] == "meshtastic")
+            .unwrap();
+        assert!(mt.get("type_label").is_none());
+        assert!(mt["cells"][0].get("hops").is_none());
+        assert_eq!(mt["cells"][0]["relay_node"], 0xABCD_0002u32);
+
+        // Asking for fewer rows than the merge holds keeps the newest.
+        let one = db
+            .query_reception_matrix(MatrixNetworks::parse("meshtastic,meshcore,reticulum"), 1)
+            .unwrap();
+        assert_eq!(one.packets.len(), 1);
+    }
+
+    #[test]
+    fn hourly_breakdown_splits_packets_and_frames() {
+        let db = database();
+        let reception = |id, hop_start, hop_limit, source| {
+            write_reception(
+                with_hops(text_packet(id, 42, 0, "m"), hop_start, hop_limit),
+                None,
+                source,
+                "!00000001",
+            )
+        };
+        db.apply(reception(1, 3, 3, DbSource::Physical)).unwrap();
+        db.apply(reception(2, 3, 2, DbSource::Physical)).unwrap();
+        db.apply(reception(3, 3, 2, DbSource::Mqtt)).unwrap();
+
+        let mt = db.query_hourly_breakdown(0).unwrap();
+        assert_eq!(mt.unit, "packets");
+        assert_eq!(mt.slots.len(), 24);
+        assert_eq!(mt.step, 3_600);
+        assert_eq!(mt.totals.iter().sum::<i64>(), 3);
+        let chart = |key: &str| mt.charts.iter().find(|chart| chart.key == key).unwrap();
+        let labels = |key: &str| -> Vec<(String, i64)> {
+            chart(key)
+                .series
+                .iter()
+                .map(|series| (series.label.clone(), series.total))
+                .collect()
+        };
+        assert_eq!(chart("channel").total, 3);
+        assert_eq!(labels("portnum"), vec![("TEXT_MESSAGE_APP".to_owned(), 3)]);
+        // Hops keep their natural order, not the busiest first.
+        assert_eq!(
+            labels("hops"),
+            vec![("direct (0 hops)".to_owned(), 1), ("1 hop".to_owned(), 2)]
+        );
+        assert_eq!(
+            labels("source"),
+            vec![("LoRa".to_owned(), 2), ("MQTT broker".to_owned(), 1)]
+        );
+        let series = &chart("portnum").series[0];
+        assert_eq!(series.counts.len(), 24);
+        assert_eq!(series.counts.iter().sum::<i64>(), 3);
+
+        db.apply(meshcore_raw(meshcore_advert([0x20, 0x0f], 2, "Rep One")))
+            .unwrap();
+        db.apply(meshcore_public_text(&[0x20], "Ana: hola")).unwrap();
+        let mc = db.query_hourly_breakdown(1).unwrap();
+        assert_eq!(mc.unit, "frames");
+        let keys: Vec<&str> = mc.charts.iter().map(|chart| chart.key).collect();
+        assert_eq!(keys, vec!["payload", "channel", "route", "gateway"]);
+        assert_eq!(mc.charts[0].total, 2);
+        assert_eq!(mc.charts[1].series[0].label, "Public");
+        assert_eq!(mc.charts[1].total, 1);
+        assert_eq!(db.query_hourly_breakdown(2).unwrap().charts[0].total, 0);
+    }
+
+    #[test]
+    fn breakdown_folds_small_series_into_others() {
+        let mut builder = BreakdownBuilder::new("x", "X", "note", 24);
+        for index in 0..12 {
+            builder.add(23, format!("s{index:02}"), 0, 100 - index);
+        }
+        let chart = builder.build();
+        assert_eq!(chart.series.len(), BREAKDOWN_SERIES);
+        let other = chart.series.last().unwrap();
+        assert!(other.other);
+        assert_eq!(other.label, "4 others");
+        assert_eq!(other.total, 92 + 91 + 90 + 89);
+        assert_eq!(chart.total, (89..=100).sum::<i64>());
+    }
+
+    #[test]
+    fn breakdown_window_picks_a_step_and_aligns_to_local_time() {
+        let now = 1_796_288_922; // 2026-12-03 10:28:42 UTC
+        let day = BreakdownWindow::last_day(now);
+        assert_eq!((day.step, day.count), (3_600, 24));
+        assert_eq!(day.end(), (now / 3_600 + 1) * 3_600);
+        assert_eq!(day.slot(day.start), Some(0));
+        assert_eq!(day.slot(day.end()), None);
+        assert_eq!(day.slot(day.start - 3_600), None);
+
+        // One hour in at most 60 buckets: minutes.
+        let hour = BreakdownWindow::new(3_600, now, 60, 0);
+        assert_eq!((hour.step, hour.count), (60, 60));
+        // A week in at most 60 buckets: 3 hours.
+        let week = BreakdownWindow::new(7 * 86_400, now, 60, 0);
+        assert_eq!((week.step, week.count), (10_800, 56));
+        // Days start at local midnight (UTC+1 here).
+        let month = BreakdownWindow::new(30 * 86_400, now, 30, 3_600);
+        assert_eq!((month.step, month.count), (86_400, 30));
+        assert_eq!((month.start + 3_600) % 86_400, 0);
+        assert!(month.start <= now - 29 * 86_400 && now < month.end());
+        // Out-of-range requests are clamped, never empty.
+        let tiny = BreakdownWindow::new(1, now, 1, 0);
+        assert_eq!((tiny.step, tiny.count), (60, 5));
+    }
+
+    #[test]
+    fn breakdown_counts_only_inside_the_window() {
+        let db = database();
+        db.apply(write_reception(text_packet(1, 42, 0, "m"), None, DbSource::Physical, "!00000001"))
+            .unwrap();
+        let now = now_unix();
+        let current = db
+            .query_breakdown(0, BreakdownWindow::new(3_600, now, 60, 0))
+            .unwrap();
+        assert_eq!(current.step, 60);
+        assert_eq!(current.totals.iter().sum::<i64>(), 1);
+        assert_eq!(*current.totals.last().unwrap() + current.totals[current.totals.len() - 2], 1);
+        // A zoomed-in window that ended an hour ago sees nothing.
+        let earlier = db
+            .query_breakdown(0, BreakdownWindow::new(3_600, now - 7_200, 60, 0))
+            .unwrap();
+        assert_eq!(earlier.totals.iter().sum::<i64>(), 0);
+        assert!(earlier.charts.iter().all(|chart| chart.series.is_empty()));
     }
 
     /// A flood advert: public key, timestamp, signature, then app data.

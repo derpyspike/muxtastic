@@ -10,6 +10,7 @@ use muxtastic_core::replay::{build_replay, ReplayInput};
 use muxtastic_core::router::{
     queue_status_reply, route_from_client_decoded, ClientAction, ClientContext,
 };
+use muxtastic_core::xmodem::{cancel_frame, cancel_to_node, opens_transfer, Claim};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -69,7 +70,7 @@ pub async fn handle(state: Arc<AppState>, id: u64, socket: TcpStream, peer: Sock
             loop {
                 match rx.recv().await {
                     Ok(frame) => {
-                        if frame.exclude_client == Some(id) {
+                        if !frame.is_for(id) {
                             continue;
                         }
                         if out_tx.send(frame.payload.to_vec()).await.is_err() {
@@ -240,9 +241,24 @@ async fn handle_to_radio(
                         debug!(%peer, "proxy message ignored: MQTT bridge disabled");
                     }
                 }
+                ClientAction::Xmodem(bytes) => {
+                    if !forward_xmodem(state, peer, client_id, &to_radio, bytes) {
+                        // Tell the app at once instead of letting it time out.
+                        if !send_to_client(out_tx, cancel_frame().encode_to_vec()).await {
+                            return false;
+                        }
+                    }
+                }
                 ClientAction::Ignore => {}
                 ClientAction::Blocked => {
                     warn!(%peer, "blocked a client command");
+                    if matches!(
+                        to_radio.payload_variant,
+                        Some(to_radio::PayloadVariant::XmodemPacket(_))
+                    ) && !send_to_client(out_tx, cancel_frame().encode_to_vec()).await
+                    {
+                        return false;
+                    }
                 }
             }
 
@@ -252,6 +268,53 @@ async fn handle_to_radio(
         }
     }
     true
+}
+
+/// Hand a client's XModem frame to the node if the client owns the transfer
+/// (or can take it). False when another client's transfer is running.
+fn forward_xmodem(
+    state: &Arc<AppState>,
+    peer: SocketAddr,
+    client_id: u64,
+    to_radio: &pb::ToRadio,
+    bytes: Vec<u8>,
+) -> bool {
+    let Some(to_radio::PayloadVariant::XmodemPacket(frame)) = &to_radio.payload_variant else {
+        return false;
+    };
+    let claim = state
+        .xmodem
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .claim(client_id, frame, Instant::now());
+    match claim {
+        Claim::Granted { cancel_first } => {
+            if cancel_first {
+                info!(client = client_id, "cancelling an abandoned XModem transfer on the node");
+                state.queue_to_node(cancel_to_node().encode_to_vec());
+            }
+            if opens_transfer(frame) {
+                let file = String::from_utf8_lossy(&frame.buffer);
+                let direction = if frame.control == pb::x_modem::Control::Soh as i32 {
+                    "write"
+                } else {
+                    "read"
+                };
+                info!(client = client_id, %peer, %file, direction, "XModem transfer started");
+            }
+            state.queue_to_node(bytes);
+            true
+        }
+        Claim::Busy { owner } => {
+            warn!(
+                client = client_id,
+                %peer,
+                owner,
+                "XModem refused: another client's transfer is running"
+            );
+            false
+        }
+    }
 }
 
 /// Queue one frame for the client. False when the client is gone or has not

@@ -249,12 +249,18 @@ fn group_text(plain: &[u8]) -> Option<(Option<u32>, String)> {
     let timestamp = u32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]);
     let body = &plain[5..];
     let end = body.iter().position(|byte| *byte == 0).unwrap_or(body.len());
-    // Text comes straight off the air: keep it on one line and drop control
-    // characters before it reaches logs or the UI.
+    // Text comes straight off the air: keep its line breaks (normalised to
+    // `\n`, which the chat shows as typed) and drop every other control
+    // character, escape sequences included, before it reaches the UI.
     let text: String = String::from_utf8_lossy(&body[..end])
+        .replace("\r\n", "\n")
         .chars()
-        .map(|ch| if ch == '\n' || ch == '\t' { ' ' } else { ch })
-        .filter(|ch| !ch.is_control())
+        .map(|ch| match ch {
+            '\r' => '\n',
+            '\t' => ' ',
+            other => other,
+        })
+        .filter(|ch| *ch == '\n' || !ch.is_control())
         .collect();
     Some((Some(timestamp), text.trim().to_owned()))
 }
@@ -354,13 +360,16 @@ mod tests {
     }
 
     #[test]
-    fn strips_control_characters_from_text() {
+    fn strips_control_characters_but_keeps_line_breaks() {
         let keys = MeshCoreKeys::default();
         let payload = seal(
             &MeshCoreChannel::public(),
-            &text_plain(1, "x: a\nb\u{1b}[31m"),
+            &text_plain(1, "x: a\nb\u{1b}[31m\r\nc\rd\te"),
         );
-        assert_eq!(keys.decrypt_group(0x05, &payload).unwrap().text, "x: a b[31m");
+        assert_eq!(
+            keys.decrypt_group(0x05, &payload).unwrap().text,
+            "x: a\nb[31m\nc\nd e"
+        );
     }
 
     #[test]

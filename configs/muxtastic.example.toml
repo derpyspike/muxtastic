@@ -60,7 +60,7 @@ tls = true
 username = ""
 password = ""
 client_id = "muxtastic-webd"
-topics = ["msh/#", "raw/#", "jencore/#", "jenrnode/#"]
+topics = ["msh/#", "raw/#", "jencore/#", "jenrnode/#", "adsb/#"]
 keepalive = 60
 
 # Extra channel keys for decoding opaque packets. The key is base64 (1-byte,
@@ -105,6 +105,8 @@ jencore_raw_uplink = false      # type 1: full MeshCore/JenCore frames
 jenrnode_raw_uplink = false     # type 2: RNode/Reticulum payloads
 jencore_root_topic = "jencore"
 jenrnode_root_topic = "jenrnode"
+adsb_raw_uplink = false         # type 3: OxiMesh ADS-B batches (SETADSB ON)
+adsb_root_topic = "adsb"
 
 keepalive = 60
 
@@ -118,6 +120,17 @@ keepalive = 60
 # keepalive = 60
 # raw_uplink = false
 # raw_scope = "uncovered"
+
+# ADS-B from OxiMesh nodes in SETADSB mode (JRAW type 3). Needs [web].
+[adsb]
+frame_retention_hours = 24      # raw frames and tracks; 0 keeps them forever
+avr_enabled = false             # dump1090-style AVR text feed (*8D...;)
+avr_host = "127.0.0.1"
+avr_port = 30002
+# Used when the receiving node has no position of its own: single-frame
+# position decoding and the "too far from the receiver" check need one.
+# reference_latitude = 40.42
+# reference_longitude = -3.70
 
 [logging]
 level = "info"                  # debug, info, warning, error

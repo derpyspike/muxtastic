@@ -15,12 +15,14 @@ use muxtastic_core::details::NodeDetails;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{info, warn};
+
+use crate::swr::{Lookup, SwrCache};
 
 use crate::db::{
     Database, DirectNode, JrawNode, JrawStats, MeshCoreRelayStats, MeshCoreTraceEntry, Message,
     MqttGateway, Node, NodeName, PacketFilter, PacketFilterOptions, PacketListEntry, PacketRow,
-    RawFilter, RawFilterOptions, RawFrame, Reception, ReceptionMatrix, RelaySample, RelayStats, Stats, Traceroute,
+    RawFilter, RawFilterOptions, RawFrame, BreakdownWindow, BREAKDOWN_BUCKETS, BREAKDOWN_RANGE_SECS, HourlyBreakdown, MatrixNetworks, Reception, ReceptionMatrix, RelaySample, RelayStats, Stats, Traceroute,
 };
 
 /// One physical node in the multi-node status payload.
@@ -91,6 +93,73 @@ struct WebState {
     db: Arc<Database>,
     status: StatusFn,
     ui: Arc<UiConfig>,
+    /// Slow answers, served while the next one is computed (see `swr`).
+    cache: Arc<SwrCache>,
+}
+
+/// How long a cached answer counts as current. Older ones are still served
+/// while one background task recomputes them.
+const STATS_FRESH: std::time::Duration = std::time::Duration::from_secs(10);
+const CHANNELS_FRESH: std::time::Duration = std::time::Duration::from_secs(5);
+const FILTERS_FRESH: std::time::Duration = std::time::Duration::from_secs(15);
+const BREAKDOWN_FRESH: std::time::Duration = std::time::Duration::from_secs(10);
+/// Answers computed faster than this are not cached: they stay exact (a small
+/// or new database) and cost little to recompute on every poll.
+const CACHE_MIN: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Run `work` and keep its answer under `key` only when it was slow.
+async fn compute_and_cache<T, F>(
+    cache: Arc<SwrCache>,
+    db: Arc<Database>,
+    key: &str,
+    work: F,
+) -> Result<T, ApiError>
+where
+    T: Clone + Send + Sync + 'static,
+    F: FnOnce(&Database) -> anyhow::Result<T> + Send + 'static,
+{
+    let started = std::time::Instant::now();
+    let value = blocking(db, work).await?;
+    if started.elapsed() >= CACHE_MIN {
+        cache.store(key, value.clone());
+    } else {
+        cache.remove(key);
+    }
+    Ok(value)
+}
+
+/// Answer from the cache under `key` when it holds a current value; an
+/// expired one is answered too, and refreshed in the background. Only a miss
+/// waits for `work`, and only slow answers are kept (see [`CACHE_MIN`]).
+async fn cached<T, F>(
+    state: &WebState,
+    key: String,
+    fresh: std::time::Duration,
+    work: F,
+) -> Result<T, ApiError>
+where
+    T: Clone + Send + Sync + 'static,
+    F: FnOnce(&Database) -> anyhow::Result<T> + Send + 'static,
+{
+    match state.cache.lookup::<T>(&key, fresh) {
+        Lookup::Fresh(value) => Ok(value),
+        Lookup::Stale { value, refresh } => {
+            if refresh {
+                let cache = state.cache.clone();
+                let db = state.db.clone();
+                tokio::spawn(async move {
+                    if let Err((_, error)) =
+                        compute_and_cache(cache.clone(), db, &key, work).await
+                    {
+                        warn!(%key, %error, "background refresh failed");
+                        cache.refresh_failed(&key);
+                    }
+                });
+            }
+            Ok(value)
+        }
+        Lookup::Miss => compute_and_cache(state.cache.clone(), state.db.clone(), &key, work).await,
+    }
 }
 
 /// Settings the page needs; never contains keys.
@@ -144,7 +213,8 @@ pub async fn serve(
     info!(%address, database = %config.database, "web UI listening");
 
     let ui = Arc::new(UiConfig::new(&config, &db));
-    axum::serve(listener, router(WebState { db, status, ui }))
+    let cache = Arc::new(SwrCache::new());
+    axum::serve(listener, router(WebState { db, status, ui, cache }))
         .with_graceful_shutdown(wait_for_shutdown(shutdown))
         .await?;
     info!("web UI stopped");
@@ -178,12 +248,16 @@ fn router(state: WebState) -> Router {
         .route("/api/packet-filters", get(api_packet_filters))
         .route("/api/jraw-nodes", get(api_jraw_nodes))
         .route("/api/jraw-stats", get(api_jraw_stats))
+        .route("/api/hourly-breakdown", get(api_hourly_breakdown))
         .route("/api/relay-stats", get(api_relay_stats))
         .route("/api/relay-series", get(api_relay_series))
         .route("/api/meshcore-traces", get(api_meshcore_traces))
         .route("/api/meshcore-relays", get(api_meshcore_relays))
         .route("/api/meshcore-gateways", get(api_meshcore_gateways))
         .route("/api/channel-nodes", get(api_channel_nodes))
+        .route("/api/adsb/aircraft", get(api_adsb_aircraft))
+        .route("/api/adsb/frames", get(api_adsb_frames))
+        .route("/api/adsb/stats", get(api_adsb_stats))
         .layer(axum::middleware::from_fn(json_etag))
         .with_state(state)
 }
@@ -267,6 +341,68 @@ struct JrawStatsQuery {
     kind: Option<i64>,
 }
 
+#[derive(Deserialize)]
+struct HourlyBreakdownQuery {
+    /// 0 Meshtastic (default), 1 MeshCore, 2 Reticulum.
+    kind: Option<i64>,
+    /// Seconds covered (default a day).
+    range: Option<i64>,
+    /// Unix time the window ends at (default now).
+    end: Option<i64>,
+    /// Most buckets wanted; the bucket size is the smallest that fits (default 24).
+    buckets: Option<usize>,
+    /// Minutes east of UTC, to start buckets at local hours and midnights.
+    tz: Option<i64>,
+}
+
+async fn api_hourly_breakdown(
+    State(state): State<WebState>,
+    Query(query): Query<HourlyBreakdownQuery>,
+) -> Result<Json<HourlyBreakdown>, ApiError> {
+    let kind = query.kind.unwrap_or(0);
+    if !(0..=2).contains(&kind) && kind != crate::db::BREAKDOWN_ADSB {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "kind must be 0 (Meshtastic), 1 (MeshCore), 2 (Reticulum) or 4 (ADS-B)".to_owned(),
+        ));
+    }
+    let range = query.range.unwrap_or(86_400);
+    if !BREAKDOWN_RANGE_SECS.contains(&range) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "range must be {} to {} seconds",
+                BREAKDOWN_RANGE_SECS.start(),
+                BREAKDOWN_RANGE_SECS.end()
+            ),
+        ));
+    }
+    let buckets = query.buckets.unwrap_or(24);
+    if !BREAKDOWN_BUCKETS.contains(&buckets) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "buckets must be {} to {}",
+                BREAKDOWN_BUCKETS.start(),
+                BREAKDOWN_BUCKETS.end()
+            ),
+        ));
+    }
+    let tz = query.tz.unwrap_or(0);
+    if !(-14 * 60..=14 * 60).contains(&tz) {
+        return Err((StatusCode::BAD_REQUEST, "tz must be -840 to 840 minutes".to_owned()));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64);
+    // A window may not end in the future: there is nothing there yet.
+    let end = query.end.unwrap_or(now).min(now);
+    let window = BreakdownWindow::new(range, end, buckets, tz * 60);
+    let key = format!("breakdown:{kind}:{}:{}:{}:{}", window.start, window.step, window.count, window.offset);
+    let breakdown = cached(&state, key, BREAKDOWN_FRESH, move |db| db.query_breakdown(kind, window)).await?;
+    Ok(Json(breakdown))
+}
+
 async fn api_jraw_stats(
     State(state): State<WebState>,
     Query(query): Query<JrawStatsQuery>,
@@ -278,7 +414,7 @@ async fn api_jraw_stats(
             "kind must be 1 (MeshCore) or 2 (Reticulum)".to_owned(),
         ));
     }
-    let stats = blocking(state.db.clone(), move |db| db.query_jraw_stats(kind)).await?;
+    let stats = cached(&state, format!("jraw-stats:{kind}"), STATS_FRESH, move |db| db.query_jraw_stats(kind)).await?;
     Ok(Json(stats))
 }
 
@@ -304,7 +440,7 @@ async fn api_stats(
     State(state): State<WebState>,
     Query(query): Query<StatsQuery>,
 ) -> Result<Json<StatsResponse>, ApiError> {
-    let stats = blocking(state.db.clone(), |db| db.query_stats()).await?;
+    let stats = cached(&state, "stats".to_owned(), STATS_FRESH, |db| db.query_stats()).await?;
     Ok(Json(StatsResponse {
         status: query.status.unwrap_or(true).then(|| (state.status)()),
         stats,
@@ -389,7 +525,7 @@ async fn api_raw_filters(
     Query(query): Query<RawFiltersQuery>,
 ) -> Result<Json<RawFilterOptions>, ApiError> {
     let kind = query.kind.unwrap_or(1);
-    let options = blocking(state.db.clone(), move |db| db.query_raw_filters(kind)).await?;
+    let options = cached(&state, format!("raw-filters:{kind}"), FILTERS_FRESH, move |db| db.query_raw_filters(kind)).await?;
     Ok(Json(options))
 }
 
@@ -480,7 +616,7 @@ async fn api_channel_nodes(
 async fn api_channels(
     State(state): State<WebState>,
 ) -> Result<Json<Vec<crate::db::ChannelInfo>>, ApiError> {
-    let channels = blocking(state.db.clone(), |db| db.query_channels()).await?;
+    let channels = cached(&state, "channels".to_owned(), CHANNELS_FRESH, |db| db.query_channels()).await?;
     Ok(Json(channels))
 }
 
@@ -565,7 +701,7 @@ async fn api_mqtt_gateways(
     Query(query): Query<MqttGatewaysQuery>,
 ) -> Result<Json<Vec<MqttGateway>>, ApiError> {
     let limit = query.limit.unwrap_or(500);
-    let gateways = blocking(state.db.clone(), move |db| db.query_mqtt_gateways(limit)).await?;
+    let gateways = cached(&state, format!("mqtt-gateways:{limit}"), FILTERS_FRESH, move |db| db.query_mqtt_gateways(limit)).await?;
     Ok(Json(gateways))
 }
 
@@ -598,7 +734,7 @@ async fn api_packets(
 async fn api_packet_filters(
     State(state): State<WebState>,
 ) -> Result<Json<PacketFilterOptions>, ApiError> {
-    let filters = blocking(state.db.clone(), |db| db.query_packet_filters()).await?;
+    let filters = cached(&state, "packet-filters".to_owned(), FILTERS_FRESH, |db| db.query_packet_filters()).await?;
     Ok(Json(filters))
 }
 
@@ -676,6 +812,8 @@ struct ReceptionsQuery {
 #[derive(Deserialize)]
 struct ReceptionMatrixQuery {
     limit: Option<usize>,
+    /// Comma-separated: `meshtastic`, `meshcore`, `reticulum` (default Meshtastic).
+    networks: Option<String>,
 }
 
 async fn api_reception_matrix(
@@ -683,7 +821,9 @@ async fn api_reception_matrix(
     Query(query): Query<ReceptionMatrixQuery>,
 ) -> Result<Json<ReceptionMatrix>, ApiError> {
     let limit = query.limit.unwrap_or(100);
-    let matrix = blocking(state.db.clone(), move |db| db.query_reception_matrix(limit)).await?;
+    let networks = MatrixNetworks::parse(query.networks.as_deref().unwrap_or(""));
+    let matrix =
+        blocking(state.db.clone(), move |db| db.query_reception_matrix(networks, limit)).await?;
     Ok(Json(matrix))
 }
 
@@ -715,6 +855,53 @@ async fn api_receptions(
     Ok(Json(receptions))
 }
 
+#[derive(Deserialize)]
+struct AdsbAircraftQuery {
+    /// Seconds since last heard (default one hour, at most a week).
+    max_age: Option<i64>,
+}
+
+async fn api_adsb_aircraft(
+    State(state): State<WebState>,
+    Query(query): Query<AdsbAircraftQuery>,
+) -> Result<Json<Vec<crate::adsb_db::AdsbAircraft>>, ApiError> {
+    let max_age = query.max_age.unwrap_or(3_600).clamp(10, 7 * 86_400);
+    let aircraft = blocking(state.db.clone(), move |db| db.query_adsb_aircraft(max_age)).await?;
+    Ok(Json(aircraft))
+}
+
+#[derive(Deserialize)]
+struct AdsbFramesQuery {
+    /// Hex ICAO address, e.g. `4840D6`.
+    icao: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn api_adsb_frames(
+    State(state): State<WebState>,
+    Query(query): Query<AdsbFramesQuery>,
+) -> Result<Json<Vec<crate::adsb_db::AdsbFrameRow>>, ApiError> {
+    let limit = query.limit.unwrap_or(200).min(2_000);
+    let icao = match query.icao.as_deref().map(str::trim).filter(|icao| !icao.is_empty()) {
+        Some(icao) => Some(
+            u32::from_str_radix(icao, 16)
+                .ok()
+                .filter(|value| *value <= 0xFF_FFFF)
+                .ok_or_else(|| bad_request("icao must be a 24-bit hex address"))?,
+        ),
+        None => None,
+    };
+    let frames = blocking(state.db.clone(), move |db| db.query_adsb_frames(icao, limit)).await?;
+    Ok(Json(frames))
+}
+
+async fn api_adsb_stats(
+    State(state): State<WebState>,
+) -> Result<Json<crate::adsb_db::AdsbStats>, ApiError> {
+    let stats = blocking(state.db.clone(), |db| db.query_adsb_stats()).await?;
+    Ok(Json(stats))
+}
+
 async fn blocking<T, F>(db: Arc<Database>, work: F) -> Result<T, ApiError>
 where
     T: Send + 'static,
@@ -725,6 +912,10 @@ where
         Ok(Err(error)) => Err(internal(error)),
         Err(error) => Err(internal(error)),
     }
+}
+
+fn bad_request(message: &str) -> ApiError {
+    (StatusCode::BAD_REQUEST, message.to_owned())
 }
 
 fn internal(error: impl Display) -> ApiError {

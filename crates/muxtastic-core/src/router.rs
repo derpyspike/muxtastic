@@ -14,6 +14,9 @@
 //! * `addContact` is blocked from every client, including loopback.
 //! * PKI encryption is stripped from `from == 0` packets.
 //! * Node config dumps are not broadcast to clients (they get a replay).
+//! * XModem file transfers (reading and writing files on the radio) are
+//!   admin-only, and the node's XModem frames go only to the client running
+//!   the transfer (see [`crate::xmodem`]).
 
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -96,6 +99,9 @@ pub enum ClientAction {
         payload: Vec<u8>,
         retained: bool,
     },
+    /// An XModem frame from an admin client: these unframed `ToRadio` bytes
+    /// go to the node if the client owns (or can take) the transfer.
+    Xmodem(Vec<u8>),
     /// Handled locally, nothing to forward or reply.
     Ignore,
     /// Rejected by a security rule.
@@ -144,6 +150,8 @@ pub enum PhysicalRoute {
         payload: Vec<u8>,
         retained: bool,
     },
+    /// An XModem frame: only the client running the transfer gets it.
+    Xmodem,
 }
 
 /// Route one `ToRadio` frame received from an app.
@@ -169,6 +177,17 @@ pub fn route_from_client_decoded(to_radio: &pb::ToRadio, ctx: &ClientContext<'_>
             resync: false,
         },
         Some(to_radio::PayloadVariant::Packet(packet)) => route_packet(to_radio, packet, ctx),
+        // Reads can copy the node's config (channel keys included) and writes
+        // can replace any file on its flash, so both count as admin.
+        Some(to_radio::PayloadVariant::XmodemPacket(_)) => {
+            if !admin_allowed(ctx) {
+                return ClientRoute::blocked();
+            }
+            ClientRoute {
+                action: ClientAction::Xmodem(to_radio.encode_to_vec()),
+                resync: false,
+            }
+        }
         _ => ClientRoute::ignore(),
     }
 }
@@ -332,6 +351,7 @@ pub fn route_from_physical(fr: &pb::FromRadio) -> PhysicalRoute {
             payload: proxy_payload(msg),
             retained: msg.retained,
         },
+        Some(from_radio::PayloadVariant::XmodemPacket(_)) => PhysicalRoute::Xmodem,
         _ => PhysicalRoute::Broadcast,
     }
 }
@@ -680,6 +700,47 @@ mod tests {
             payload_variant: Some(from_radio::PayloadVariant::Packet(Default::default())),
         };
         assert_eq!(route_from_physical(&fr), PhysicalRoute::Broadcast);
+    }
+
+    #[test]
+    fn xmodem_needs_an_admin_address_for_reads_and_writes() {
+        use pb::x_modem::Control;
+        for control in [Control::Stx, Control::Soh, Control::Ack, Control::Eot] {
+            let to_radio = pb::ToRadio {
+                payload_variant: Some(to_radio::PayloadVariant::XmodemPacket(pb::XModem {
+                    control: control as i32,
+                    buffer: b"/prefs/config.proto".to_vec(),
+                    ..Default::default()
+                })),
+            };
+            let raw = to_radio.encode_to_vec();
+            let allow = [Cidr::parse("192.168.1.0/24").unwrap()];
+            let route = |ip: &str| {
+                route_from_client(
+                    &raw,
+                    &ClientContext {
+                        ip: ip.parse().unwrap(),
+                        node_num: 7,
+                        allow_admin_from: &allow,
+                        blocked_portnums: &[],
+                    },
+                )
+                .action
+            };
+            assert_eq!(route("127.0.0.1"), ClientAction::Xmodem(raw.clone()));
+            assert_eq!(route("::ffff:192.168.1.5"), ClientAction::Xmodem(raw.clone()));
+            assert_eq!(route("192.168.2.5"), ClientAction::Blocked);
+            assert_eq!(route("203.0.113.9"), ClientAction::Blocked);
+        }
+    }
+
+    #[test]
+    fn physical_xmodem_frames_are_not_broadcast() {
+        let fr = pb::FromRadio {
+            id: 0,
+            payload_variant: Some(from_radio::PayloadVariant::XmodemPacket(Default::default())),
+        };
+        assert_eq!(route_from_physical(&fr), PhysicalRoute::Xmodem);
     }
 
     #[test]
