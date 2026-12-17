@@ -16,6 +16,17 @@ const state = {
   nodeVia: "",
   nodeHardware: "",
   nodeChannel: "",
+  nodeIdKind: "",
+  nodeOkMqtt: "",
+  /** "" any time; a positive number of seconds = heard within it; negative = silent for at least that long. */
+  nodeAge: "",
+  nodeJType: "",
+  nodeJGateway: "",
+  nodeMcFirmware: "",
+  nodeMcRegion: "",
+  nodeMcHash: "",
+  nodeJFlag: "",
+  dupKeysOpen: false,
   nodeSort: "last_heard",
   nodeSortDir: "desc",
   nodes: [],
@@ -27,6 +38,7 @@ const state = {
   packetGateway: "",
   packetSource: "",
   packetDecrypted: "",
+  packetOkMqtt: "",
   nodeNamesAt: 0,
   nodeNamesSignature: "",
   nodeNamesVersion: 0,
@@ -37,6 +49,21 @@ const state = {
   aircraftSearch: "",
   /** ICAO (hex) whose frames are listed, or null for all. */
   aircraftIcao: null,
+  /** Telemetry tab: "gateways" (the sources) or "all" nodes. */
+  telemetryScope: "gateways",
+  nexusSearch: "",
+  nexusFirmware: "",
+  nexusNode: null,
+  nexusOverview: null,
+  nexusSeries: null,
+  nexusExScope: "node",
+  nexusExKind: "",
+  nexusExShow: 40,
+  telemetrySearch: "",
+  /** Node whose charts are drawn, or null for the first listed. */
+  telemetryNode: null,
+  telemetryNodes: null,
+  telemetrySeries: null,
   mapMeshCore: true,
   mapMaxAge: "",
   /** Role tick-box keys (`mt:<role>`, `mc:<type>`) the viewer unticked. */
@@ -606,6 +633,7 @@ function renderNodeStrips(nodes) {
   for (const status of nodes) {
     const node = status.node;
     const strip = element("section", "node-strip");
+    strip.setAttribute("role", "listitem");
     const badge = element("div", "node-badge");
     badge.textContent = node?.short_name || "??";
     badge.style.background = node?.color || "#45475a";
@@ -622,11 +650,18 @@ function renderNodeStrips(nodes) {
         ? "connected"
         : "waiting for node info";
     const stateClass = !status.connected ? "off" : node ? "ok" : "warn";
+    strip.title = `${nodeName} · ${stateLabel}`;
+    // Connected is the normal case: a green dot. Anything else is spelled out.
+    if (stateClass === "ok") {
+      const dot = element("span", "node-dot");
+      dot.setAttribute("aria-label", stateLabel);
+      details.appendChild(dot);
+    }
     details.appendChild(title);
-
-    const state = element("div", "node-status");
-    state.appendChild(element("span", `pill ${stateClass}`, stateLabel));
-    details.appendChild(state);
+    if (stateClass !== "ok") {
+      strip.classList.add(stateClass);
+      details.appendChild(element("span", `node-state ${stateClass}`, stateLabel));
+    }
 
     strip.appendChild(badge);
     strip.appendChild(details);
@@ -674,7 +709,7 @@ const VIEW_BUCKETS_MIN = 60;
 const VIEW_BUCKETS_MAX = 300;
 const PANEL_HEIGHT = 150;
 const RANGE_STORAGE_KEY = "muxtastic.statsRange";
-const TOTAL_COLOR = "#89b4fa";
+const TOTAL_COLOR = "var(--blue)";
 const CHART_PAD = { left: 46, right: 10, top: 10, bottom: 22 };
 /** Spacing between x-axis labels, smallest first; one is picked per width. */
 const LABEL_INTERVALS = [60, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800];
@@ -857,7 +892,10 @@ function updateRangeBars() {
     bar.querySelector(".range-now").hidden = end == null;
     bar.querySelector(".range-out").disabled = range >= RANGE_MAX_SECS;
     const view = state.chartView;
-    const data = bar.id === "chart-dialog-range" && view ? view.data || state.breakdowns[view.family] : state.breakdowns[state.statsFamily];
+    const data = bar.id === "chart-dialog-range" && view
+      ? view.data || state.breakdowns[view.family]
+      : bar.id === "telemetry-range" ? state.telemetrySeries
+      : bar.id === "nexus-range" ? state.nexusSeries : state.breakdowns[state.statsFamily];
     // The last bucket of a live window ends in the future: say "now".
     const span = data ? `${fmtWhen(data.start)} – ${data.end > nowSecs() ? "now" : fmtWhen(data.end)}` : "";
     const label = end == null ? `last ${fmtSpan(range)}${span ? ` · ${span}` : ""}` : span || "selected window";
@@ -1244,6 +1282,1001 @@ async function loadBreakdown(run, family) {
   if (state.chartView && state.chartView.family === family) await loadChartView(run);
 }
 
+/* ---------- Telemetry ---------- */
+
+/** How far back the node list looks. */
+const TELEMETRY_LIST_AGE = 7 * 86400;
+/** A source silent for this long is flagged (it reports the queue every minute). */
+const TELEMETRY_STALE_SECS = 300;
+/** Buckets per telemetry chart. */
+const TELEMETRY_BUCKETS = 120;
+/** Points closer than this are joined; a longer silence is drawn as a gap. */
+const TELEMETRY_JOIN_SECS = 1800;
+const TELEMETRY_COLORS = ["var(--blue)", "var(--peach)", "var(--green)", "var(--red)", "var(--mauve)", "var(--yellow)", "var(--teal)", "var(--maroon)"];
+
+const fmtPercentValue = (value) => `${Number(value).toFixed(1)}%`;
+const fmtDbm = (value) => `${Math.round(Number(value))} dBm`;
+const fmtBattery = (value) => (Number(value) === 101 ? "🔌 powered" : `${Math.round(Number(value))}%`);
+const fmtVolts = (value) => `${Number(value).toFixed(2)} V`;
+const INA_BATTERY_NOTE = "The battery pin reads 101 % (external power, or nothing on it), so the battery shown is INA channel 1: nodes that run their battery through an INA sensor report it there.";
+const fmtDecimal = (value) => (Math.abs(Number(value)) >= 100 ? fmtNum(Math.round(Number(value))) : String(Number(Number(value).toFixed(2))));
+
+/**
+ * Charts of one node, in order. Each line is `kind.field` from the series
+ * (`increases` for counters, which show growth per bucket). Fields no chart
+ * names get one chart per kind at the end, so nothing a node sends is hidden.
+ */
+const TELEMETRY_CHARTS = [
+  { title: "Channel utilisation and airtime TX", format: fmtPercentValue, lines: [
+    ["device.channel_utilization", "ch util"], ["device.air_util_tx", "airtime TX"],
+    ["local.channel_utilization", "ch util (LocalStats)"], ["local.air_util_tx", "airtime TX (LocalStats)"],
+  ] },
+  { title: "Noise floor", format: fmtDbm, lines: [["local.noise_floor", "noise floor"]] },
+  { title: "Heap", format: fmtBytes, lines: [["local.heap_free_bytes", "free"], ["local.heap_total_bytes", "total"]] },
+  { title: "Packets per bucket", format: fmtNum, increases: true, lines: [
+    ["local.num_packets_rx", "RX"], ["local.num_packets_rx_bad", "RX bad"], ["local.num_rx_dupe", "RX dupes"],
+    ["local.num_packets_tx", "TX"], ["local.num_tx_relay", "relayed"], ["local.num_tx_relay_canceled", "relay cancelled"],
+    ["local.num_tx_dropped", "TX dropped"],
+  ] },
+  { title: "Nodes", format: fmtNum, lines: [["local.num_online_nodes", "online"], ["local.num_total_nodes", "in node DB"]] },
+  { title: "Battery", format: fmtBattery, lines: [["device.battery_level", "battery"]] },
+  { title: "Voltage", format: fmtVolts, lines: [["device.voltage", "battery pin"], ["power.ch1_voltage", "INA 1"], ["environment.voltage", "sensor"]] },
+  { title: "Uptime", format: fmtDuration, lines: [["device.uptime_seconds", "device metrics"], ["local.uptime_seconds", "LocalStats"], ["host.uptime_seconds", "host"]] },
+  { title: "TX queue", format: fmtNum, lines: [["queue.free", "free"], ["queue.maxlen", "size"]] },
+  { title: "Temperature", format: (value) => `${Number(value).toFixed(1)} °C`, lines: [
+    ["environment.temperature", "air"], ["environment.soil_temperature", "soil"], ["health.temperature", "body"],
+  ] },
+  { title: "Humidity", format: fmtPercentValue, lines: [["environment.relative_humidity", "relative humidity"]] },
+  { title: "Pressure", format: (value) => `${Number(value).toFixed(1)} hPa`, lines: [["environment.barometric_pressure", "barometric"]] },
+];
+
+/**
+ * Not charted: identity and firmware facts (they arrive once per connect
+ * and are listed in the table and on the Sources cards), and the queue's
+ * result code.
+ */
+const TELEMETRY_UNCHARTED = /^(metadata|myinfo)\.|^queue\.res$/;
+
+const TELEMETRY_KIND_NAMES = {
+  device: "device metrics", local: "LocalStats", environment: "environment", power: "power",
+  air_quality: "air quality", health: "health", host: "host", traffic: "traffic management",
+  queue: "TX queue", myinfo: "node info", metadata: "firmware", invalid: "undecodable", empty: "empty",
+};
+
+/** The newest value of `field` among the samples of `kinds`. */
+function telemetryNewest(node, kinds, field) {
+  let best = null;
+  for (const kind of kinds) {
+    const sample = node.kinds[kind];
+    const value = sample?.metrics?.[field];
+    if (value == null) continue;
+    if (!best || sample.at > best.at) best = { value, at: sample.at, kind };
+  }
+  return best;
+}
+
+function telemetryFlagFor(node, kind, field) {
+  return node.flags.find((flag) => flag.kind === kind && flag.field === field) || null;
+}
+
+/** A value with where it came from in its tooltip, red when it cannot be right. */
+function telemetrySpan(node, found, field, text) {
+  const flag = telemetryFlagFor(node, found.kind, field);
+  const span = element("span", flag ? "bad-value" : "", text);
+  const kindName = TELEMETRY_KIND_NAMES[found.kind] || found.kind;
+  span.title = `${kindName} · ${fmtTime(found.at)}${flag ? ` · ${flag.why}` : ""}`;
+  return span;
+}
+
+function telemetryCell(node, kinds, field, format) {
+  const cell = element("td", "num");
+  const found = telemetryNewest(node, kinds, field);
+  if (!found) {
+    cell.appendChild(element("span", "muted", "—"));
+    return cell;
+  }
+  cell.appendChild(telemetrySpan(node, found, field, typeof found.value === "number" ? format(found.value) : String(found.value)));
+  return cell;
+}
+
+/** Short summary of sensor telemetry: weather, power, air, host. */
+function telemetrySensors(node) {
+  const parts = [];
+  const add = (kind, field, format) => {
+    const value = node.kinds[kind]?.metrics?.[field];
+    if (value == null) return;
+    const found = { value, at: node.kinds[kind].at, kind };
+    parts.push(telemetrySpan(node, found, field, typeof value === "number" ? format(value) : String(value)));
+  };
+  add("environment", "temperature", (value) => `${value.toFixed(1)} °C`);
+  add("environment", "relative_humidity", (value) => `${Math.round(value)}% RH`);
+  add("environment", "barometric_pressure", (value) => `${value.toFixed(0)} hPa`);
+  add("environment", "lux", (value) => `${fmtDecimal(value)} lx`);
+  add("environment", "wind_speed", (value) => `${fmtDecimal(value)} m/s`);
+  add("power", "ch1_voltage", (value) => `ch1 ${value.toFixed(2)} V`);
+  add("power", "ch1_current", (value) => `${fmtDecimal(value)} mA`);
+  add("air_quality", "pm25_standard", (value) => `PM2.5 ${value}`);
+  add("air_quality", "co2", (value) => `CO₂ ${value} ppm`);
+  add("health", "heart_bpm", (value) => `${value} bpm`);
+  add("host", "load1", (value) => `load ${(value / 100).toFixed(2)}`);
+  if (node.kinds.invalid) {
+    const broken = element("span", "bad-value", "undecodable telemetry");
+    broken.title = `${fmtTime(node.kinds.invalid.at)} · payload ${node.kinds.invalid.metrics.payload_hex}`;
+    parts.push(broken);
+  }
+  const cell = element("td", "telemetry-sensors");
+  if (!parts.length) cell.appendChild(element("span", "muted", "—"));
+  parts.forEach((part, index) => {
+    if (index) cell.appendChild(textNode(" · "));
+    cell.appendChild(part);
+  });
+  return cell;
+}
+
+/**
+ * Firmware the node told the mux when it connected. Only sources do:
+ * other nodes never send theirs in the clear.
+ */
+function telemetryFirmware(node) {
+  const cell = element("td", "mono");
+  const sample = node.kinds.metadata;
+  const version = sample?.metrics?.firmware_version;
+  if (!version) {
+    const none = element("span", "muted", "—");
+    // Sent by the node itself to the mux, not just heard through a source.
+    const connected = Object.values(node.kinds).some((item) => item.local && item.source === "physical");
+    none.title = connected
+      ? "this source has not reported its firmware yet"
+      : node.gateway
+        ? "heard over MQTT only; MQTT does not carry the firmware version"
+        : "only connected sources report their firmware; other nodes never send it in the clear";
+    cell.appendChild(none);
+    return cell;
+  }
+  const span = element("span", "", version);
+  const hardware = sample.metrics.hw_model && sample.metrics.hw_model !== "UNSET" ? `${sample.metrics.hw_model} · ` : "";
+  span.title = `${hardware}reported on connect · ${fmtTime(sample.at)}`;
+  cell.appendChild(span);
+  return cell;
+}
+
+/* ---------- Nexus ---------- */
+
+const NEXUS_FIRMWARE_NAMES = { nexus: "Nexus 2.8", oximesh: "OxiMesh", nexus27: "Nexus 2.7" };
+const NEXUS_MARKS = {
+  trusted: ["🔒", "The command was signed by a key this node trusts."],
+  valid: ["🟢", "The command carried a valid signature from a key this node does not know."],
+  failed: ["🟠", "The command carried a signature that does not verify."],
+  unsigned: ["🔴", "The command was not signed."],
+};
+const NEXUS_NOT_MEASURED = "Its sensor prints 0 for what it does not measure, so this is no reading.";
+const fmtCelsius = (value) => `${Number(value).toFixed(1)} °C`;
+const fmtHpa = (value) => `${Number(value).toFixed(1)} hPa`;
+
+function nexusName(node) {
+  return node.long_name || node.short_name || node.node_id;
+}
+
+function nexusShown(nodes) {
+  const search = state.nexusSearch.trim().toLowerCase();
+  return nodes.filter((node) => {
+    if (state.nexusFirmware === "pong" ? !node.pong_title : state.nexusFirmware && node.firmware !== state.nexusFirmware) return false;
+    if (!search) return true;
+    return [node.long_name, node.short_name, node.node_id, node.pong_title].some((text) => text && text.toLowerCase().includes(search));
+  });
+}
+
+async function loadNexus(run) {
+  const data = await fetchJson(run, "/api/nexus/overview");
+  state.nexusOverview = data;
+  const shown = nexusShown(data.nodes);
+  if (!shown.some((node) => node.node_num === state.nexusNode)) state.nexusNode = shown[0]?.node_num ?? null;
+  const key = `${state.nexusSearch}|${state.nexusFirmware}|${state.nexusNode}|${state.nexusExScope}|${state.nexusExKind}|${state.nexusExShow}`;
+  renderIfChanged("nexus", data, key, () => renderNexus(data));
+  if (state.nexusNode == null) {
+    state.nexusSeries = null;
+    renderIfChanged("nexus-series", null, "", () => renderNexusSeries(null));
+    return;
+  }
+  const { range, end } = state.statsRange;
+  const params = new URLSearchParams({
+    node: shortId(state.nexusNode),
+    range: String(range),
+    buckets: String(TELEMETRY_BUCKETS),
+    tz: String(-new Date().getTimezoneOffset()),
+  });
+  if (end != null) params.set("end", String(end));
+  const series = await fetchJson(run, `/api/nexus/series?${params}`);
+  state.nexusSeries = series;
+  updateRangeBars();
+  renderIfChanged("nexus-series", series, `${state.nexusNode}|${rangeKey()}`, () => renderNexusSeries(series));
+}
+
+/** A value from a node's newest replies, red when it cannot be right. */
+function nexusValue(node, group, name, format) {
+  const stamped = node[group]?.[name];
+  if (!stamped) {
+    if (node.not_measured?.includes(name)) {
+      const none = element("span", "muted", "not measured");
+      none.title = NEXUS_NOT_MEASURED;
+      return none;
+    }
+    return null;
+  }
+  const flag = node.flags?.find((item) => item.field === name && item.at === stamped.at);
+  const span = element("span", flag ? "bad-value" : "", format(stamped.value));
+  span.title = `${flag ? `${flag.why} · ` : ""}from ${stamped.kind || "a reply"} · ${fmtTime(stamped.at)}`;
+  return span;
+}
+
+function nexusCell(node, group, name, format) {
+  const cell = element("td", "num");
+  cell.appendChild(nexusValue(node, group, name, format) || element("span", "muted", "—"));
+  return cell;
+}
+
+function nexusFirmwareCell(node) {
+  const cell = element("td");
+  if (node.firmware) {
+    const tag = element("span", "fw-tag", NEXUS_FIRMWARE_NAMES[node.firmware] || node.firmware);
+    tag.title = node.firmware === "nexus27" ? "Writes \"Nexus\" before its replies and no signature mark: Nexus 2.7" : `Writes ${node.firmware === "oximesh" ? "OM" : "JT"} before its replies`;
+    cell.appendChild(tag);
+  }
+  if (node.pong_title) {
+    const bot = element("span", "pill", `ping bot · ${node.pong_title}`);
+    bot.title = "Answers pings with this title and how it heard them";
+    cell.appendChild(bot);
+  }
+  const version = node.text?.version;
+  if (version) {
+    const span = element("div", "mono muted", version.value);
+    span.title = `from ${version.kind} · ${fmtTime(version.at)}`;
+    cell.appendChild(span);
+  }
+  return cell;
+}
+
+function nexusMarkElement(mark) {
+  const known = NEXUS_MARKS[mark];
+  if (!known) return null;
+  const span = element("span", "nexus-mark", known[0]);
+  span.title = known[1];
+  return span;
+}
+
+function renderNexus(data) {
+  const shown = nexusShown(data.nodes);
+  const body = $("nexus-list");
+  body.replaceChildren();
+  let bad = 0;
+  for (const node of shown) {
+    const row = element("tr", "clickable");
+    if (node.node_num === state.nexusNode) row.classList.add("selected");
+    row.title = "Show this node's charts and replies";
+    row.addEventListener("click", () => {
+      state.nexusNode = node.node_num;
+      refreshActive(true);
+    });
+    const name = element("td");
+    name.appendChild(element("strong", "", nexusName(node)));
+    name.appendChild(element("span", "mono muted", ` ${node.node_id}`));
+    const mark = nexusMarkElement(node.mark);
+    if (mark) name.appendChild(mark);
+    row.appendChild(name);
+    row.appendChild(nexusFirmwareCell(node));
+
+    const battery = element("td", "num");
+    const inaVolts = nexusValue(node, "device", "ina_voltage1", (value) => `INA 1 ${fmtVolts(value)}`);
+    if (node.device?.battery_level?.value === 101 && inaVolts) {
+      // The battery runs through the INA, not the battery pin.
+      battery.appendChild(inaVolts);
+      const inaAmps = nexusValue(node, "device", "ina_current1", (value) => `${fmtNum(Math.round(value) || 0)} mA`);
+      if (inaAmps) {
+        battery.appendChild(element("br"));
+        battery.appendChild(inaAmps);
+      }
+      const pin = element("div", "muted", "pin 101 %");
+      pin.title = INA_BATTERY_NOTE;
+      battery.appendChild(pin);
+    } else {
+      const level = nexusValue(node, "device", "battery_level", fmtBattery);
+      const volts = nexusValue(node, "device", "voltage", fmtVolts);
+      if (level) battery.appendChild(level);
+      if (level && volts) battery.appendChild(element("br"));
+      if (volts) battery.appendChild(volts);
+      if (!level && !volts) battery.appendChild(element("span", "muted", "—"));
+    }
+    row.appendChild(battery);
+    row.appendChild(nexusCell(node, "device", "channel_utilization", fmtPercentValue));
+    row.appendChild(nexusCell(node, "device", "air_util_tx", fmtPercentValue));
+
+    const temperature = element("td", "num");
+    const air = nexusValue(node, "device", "temperature", fmtCelsius);
+    const chip = nexusValue(node, "device", "cpu_temperature", (value) => `chip ${fmtCelsius(value)}`);
+    if (air) temperature.appendChild(air);
+    if (air && chip) temperature.appendChild(element("br"));
+    if (chip) temperature.appendChild(chip);
+    if (!air && !chip) temperature.appendChild(element("span", "muted", "—"));
+    row.appendChild(temperature);
+    row.appendChild(nexusCell(node, "device", "relative_humidity", fmtPercentValue));
+    row.appendChild(nexusCell(node, "device", "barometric_pressure", fmtHpa));
+
+    const ina = element("td", "num");
+    for (const channel of [1, 2, 3]) {
+      const volt = nexusValue(node, "device", `ina_voltage${channel}`, fmtVolts);
+      const amp = nexusValue(node, "device", `ina_current${channel}`, (value) => `${fmtNum(value)} mA`);
+      if (!volt && !amp) continue;
+      const line = element("div");
+      line.appendChild(element("span", "muted", `${channel}: `));
+      if (volt) line.appendChild(volt);
+      if (volt && amp) line.appendChild(textNode(" · "));
+      if (amp) line.appendChild(amp);
+      ina.appendChild(line);
+    }
+    if (!ina.childElementCount) ina.appendChild(element("span", "muted", "—"));
+    row.appendChild(ina);
+    row.appendChild(nexusCell(node, "device", "uptime_seconds", fmtDuration));
+
+    const heard = element("td", "num");
+    const rssi = nexusValue(node, "heard", "rssi", fmtDbm);
+    const snr = nexusValue(node, "heard", "snr", (value) => `SNR ${Number(value).toFixed(1)}`);
+    const hops = node.heard?.hops_used;
+    if (rssi) heard.appendChild(rssi);
+    if (snr) {
+      heard.appendChild(element("br"));
+      heard.appendChild(snr);
+    }
+    if (hops) {
+      const start = node.heard.hop_start?.value;
+      const span = element("div", "muted", `${fmtNum(hops.value)}${start != null ? `/${fmtNum(start)}` : ""} hops`);
+      span.title = `hops used / hop start of the command · ${fmtTime(hops.at)}`;
+      heard.appendChild(span);
+    }
+    if (!heard.childElementCount) heard.appendChild(element("span", "muted", "—"));
+    row.appendChild(heard);
+
+    const replies = element("td", "num");
+    const total = Object.values(node.kinds).reduce((sum, count) => sum + count, 0);
+    const counts = element("span", "", fmtNum(total));
+    counts.title = Object.entries(node.kinds).map(([kind, count]) => `${kind || "notice"} ${count}`).join(" · ");
+    replies.appendChild(counts);
+    row.appendChild(replies);
+    row.appendChild(timeElement("td", "", node.last_at));
+    if (node.flags?.length) bad += 1;
+    body.appendChild(row);
+  }
+  if (!shown.length) {
+    const row = element("tr");
+    const cell = element("td", "muted", data.nodes.length ? "No node matches." : "No Nexus replies heard in the last 7 days.");
+    cell.colSpan = 13;
+    row.appendChild(cell);
+    body.appendChild(row);
+  }
+  $("nexus-count").textContent = `${shown.length} of ${data.nodes.length} nodes · ${fmtNum(data.commands)} commands, ${fmtNum(data.replies)} replies, ${fmtNum(data.pages)} pages, ${fmtNum(data.pongs)} pongs`;
+  const badNote = $("nexus-bad");
+  badNote.hidden = !bad;
+  badNote.textContent = bad ? `${bad} with values in red` : "";
+  renderNexusExchanges(data);
+}
+
+const NEXUS_CHARTS = [
+  { title: "Battery", format: fmtBattery, lines: [["telemetry.battery_level", "TELEMETRY"], ["rt.battery_level", "RT"]] },
+  { title: "Battery voltage", format: fmtVolts, lines: [
+    ["telemetry.voltage", "battery pin"], ["rt.voltage", "battery pin (RT)"], ["telemetry.ina_voltage1", "INA 1"], ["rt.ina_voltage1", "INA 1 (RT)"],
+  ] },
+  { title: "Channel utilisation and airtime TX", format: fmtPercentValue, lines: [
+    ["telemetry.channel_utilization", "ch util"], ["rt.channel_utilization", "ch util (RT)"],
+    ["telemetry.air_util_tx", "airtime TX"], ["rt.air_util_tx", "airtime TX (RT)"],
+  ] },
+  { title: "Temperature", format: fmtCelsius, lines: [
+    ["telemetry.temperature", "sensor"], ["rt.temperature", "sensor (RT)"], ["rt.cpu_temperature", "chip"],
+  ] },
+  { title: "Humidity", format: fmtPercentValue, lines: [["telemetry.relative_humidity", "TELEMETRY"], ["rt.relative_humidity", "RT"]] },
+  { title: "Pressure", format: fmtHpa, lines: [["telemetry.barometric_pressure", "TELEMETRY"], ["rt.barometric_pressure", "RT"]] },
+  { title: "INA voltage", format: fmtVolts, lines: [
+    ["telemetry.ina_voltage1", "1"], ["telemetry.ina_voltage2", "2"], ["telemetry.ina_voltage3", "3"],
+    ["rt.ina_voltage1", "1 (RT)"],
+  ] },
+  { title: "INA current", format: (value) => `${fmtNum(value)} mA`, lines: [
+    ["telemetry.ina_current1", "1"], ["telemetry.ina_current2", "2"], ["telemetry.ina_current3", "3"],
+    ["rt.ina_current1", "1 (RT)"],
+  ] },
+  { title: "Uptime", format: fmtDuration, lines: [["uptime.uptime_seconds", "UPTIME"], ["rt.uptime_seconds", "RT (days, 2 decimals)"]] },
+  { title: "RSSI of the command (or ping) as heard", format: fmtDbm, lines: [
+    ["rt_heard.rssi", "RT"], ["rssi_heard.rssi", "RSSI"], ["pong_heard.rssi", "ping"],
+  ] },
+  { title: "SNR as heard", format: (value) => `${Number(value).toFixed(1)} dB`, lines: [
+    ["rt_heard.snr", "RT"], ["rssi_heard.snr", "RSSI"], ["pong_heard.snr", "ping"],
+  ] },
+  { title: "Hops used", format: fmtNum, lines: [
+    ["rt_heard.hops_used", "RT"], ["rssi_heard.hops_used", "RSSI"], ["pong_heard.hops_used", "ping"],
+  ] },
+  { title: "Frequency error as heard", format: (value) => `${fmtNum(value)} Hz`, lines: [
+    ["rt_heard.frequency_error", "RT"], ["rssi_heard.frequency_error", "RSSI"], ["pong_heard.frequency_error", "ping"],
+  ] },
+];
+
+function renderNexusSeries(series) {
+  const charts = $("nexus-charts");
+  charts.replaceChildren();
+  const flags = $("nexus-flags");
+  flags.replaceChildren();
+  const node = state.nexusOverview?.nodes.find((item) => item.node_num === state.nexusNode);
+  $("nexus-chart-title").textContent = node ? `Charts of ${nexusName(node)}` : "Charts";
+  if (!series) {
+    $("nexus-chart-sub").textContent = "";
+    charts.appendChild(empty("Pick a node above."));
+    return;
+  }
+  const reboots = series.reboots.filter((at) => at >= series.start && at < series.end);
+  $("nexus-chart-sub").textContent = `${fmtNum(series.samples)} readings${reboots.length ? ` · ${reboots.length} reboot${reboots.length === 1 ? "" : "s"} (red lines)` : ""}`;
+  if (series.flags.length) {
+    const list = element("div", "telemetry-flag-list");
+    list.appendChild(element("strong", "bad-value", `${series.flags.length} implausible value${series.flags.length === 1 ? "" : "s"} in this window: `));
+    for (const flag of series.flags.slice(-8).reverse()) {
+      list.appendChild(element("span", "bad-value", `${fmtClock(flag.at)} ${flag.kind}.${flag.field} = ${JSON.stringify(flag.value)} (${flag.why})`));
+    }
+    flags.appendChild(list);
+  }
+  const used = new Set();
+  const draw = (title, format, lines) => {
+    const present = lines
+      .map(([key, label], index) => ({ key, label, values: series.series[key], color: TELEMETRY_COLORS[index % TELEMETRY_COLORS.length] }))
+      .filter((line) => line.values && line.values.some((value) => value != null));
+    for (const [key] of lines) used.add(key);
+    if (present.length) charts.appendChild(gaugeChart({ title, format, lines: present, series, reboots, increases: false }));
+  };
+  for (const chart of NEXUS_CHARTS) draw(chart.title, chart.format, chart.lines);
+  const rest = Object.keys(series.series).filter((key) => !used.has(key));
+  if (rest.length) draw("Other values", fmtDecimal, rest.map((key) => [key, key]));
+  if (!charts.childElementCount) charts.appendChild(empty("No numbers from this node in this window."));
+}
+
+function nexusExchangeMatches(exchange, node) {
+  const involves = (num) => exchange.answers.some((answer) => answer.from.node_id === shortId(num))
+    || exchange.command?.from.node_id === shortId(num)
+    || exchange.command?.command.target === num;
+  if (state.nexusExScope === "node" && (node == null || !involves(node))) return false;
+  const pong = exchange.answers.some((answer) => answer.kind === "PONG");
+  switch (state.nexusExKind) {
+    case "answered": return Boolean(exchange.command && exchange.answers.length);
+    case "unanswered": return Boolean(exchange.command && !exchange.answers.length);
+    case "loose": return !exchange.command && !pong;
+    case "pong": return pong;
+    default: return true;
+  }
+}
+
+function nexusAnswerElement(answer, command) {
+  const box = element("div", "nexus-answer");
+  const head = element("div", "nexus-answer-head");
+  const mark = nexusMarkElement(answer.mark);
+  if (mark) head.appendChild(mark);
+  head.appendChild(element("strong", "", answer.from.long_name || answer.from.short_name || answer.from.node_id));
+  head.appendChild(element("span", "mono muted", ` ${answer.from.node_id}`));
+  if (answer.firmware) head.appendChild(element("span", "fw-tag", NEXUS_FIRMWARE_NAMES[answer.firmware] || answer.firmware));
+  if (answer.kind) head.appendChild(element("span", "pill", answer.kind === "PONG" ? `pong · ${answer.title}` : answer.title || answer.kind));
+  const when = command ? `+${fmtNum(answer.first_at - command.at)} s` : fmtTime(answer.first_at);
+  const time = element("span", "muted", ` ${when}`);
+  time.title = new Date(answer.first_at * 1000).toLocaleString();
+  head.appendChild(time);
+  if (answer.pages?.length) {
+    head.appendChild(element("span", "muted", ` · page${answer.pages.length === 1 ? "" : "s"} ${answer.pages.join(", ")}`));
+  }
+  if (answer.missing_pages?.length) {
+    const lost = element("span", "bad-value", ` · page${answer.missing_pages.length === 1 ? "" : "s"} ${answer.missing_pages.join(", ")} lost`);
+    lost.title = "Pages are numbered from 1; these never arrived, so the text around them is incomplete.";
+    head.appendChild(lost);
+  }
+  for (const flag of answer.flags || []) {
+    head.appendChild(element("span", "bad-value", ` · ${flag.field} ${JSON.stringify(flag.value)} (${flag.why})`));
+  }
+  box.appendChild(head);
+  box.appendChild(element("pre", "nexus-text", answer.text));
+  return box;
+}
+
+function renderNexusExchanges(data) {
+  const list = $("nexus-exchanges");
+  list.replaceChildren();
+  const exchanges = data.exchanges.filter((exchange) => nexusExchangeMatches(exchange, state.nexusNode));
+  $("nexus-ex-count").textContent = `${fmtNum(exchanges.length)} shown${data.exchange_count > data.exchanges.length ? ` · newest ${fmtNum(data.exchanges.length)} of ${fmtNum(data.exchange_count)}` : ""}`;
+  for (const exchange of exchanges.slice(0, state.nexusExShow)) {
+    const card = element("div", "nexus-ex");
+    const head = element("div", "nexus-ex-head");
+    const command = exchange.command;
+    if (command) {
+      head.appendChild(timeElement("span", "muted", command.at));
+      head.appendChild(textNode(" "));
+      head.appendChild(element("strong", "", command.from.long_name || command.from.short_name || command.from.node_id));
+      head.appendChild(textNode(" → "));
+      head.appendChild(element("code", "", command.text));
+      head.appendChild(element("span", "muted", ` on ${command.channel_name || "?"}`));
+      if (!exchange.answers.length) head.appendChild(element("span", "muted", " · no answer heard"));
+    } else {
+      head.appendChild(timeElement("span", "muted", exchange.at));
+      const pong = exchange.answers.some((answer) => answer.kind === "PONG");
+      head.appendChild(element("span", "muted", pong ? " · pong (the ping is not a Nexus command)" : " · no command heard for this"));
+    }
+    card.appendChild(head);
+    for (const answer of exchange.answers) card.appendChild(nexusAnswerElement(answer, command));
+    list.appendChild(card);
+  }
+  if (exchanges.length > state.nexusExShow) {
+    const more = element("button", "button", `Show ${fmtNum(Math.min(40, exchanges.length - state.nexusExShow))} more`);
+    more.type = "button";
+    more.addEventListener("click", () => {
+      state.nexusExShow += 40;
+      renderNexusExchanges(state.nexusOverview);
+    });
+    list.appendChild(more);
+  }
+  if (!exchanges.length) {
+    list.appendChild(empty(state.nexusExScope === "node" && state.nexusNode == null ? "Pick a node above." : "Nothing here in the last 7 days."));
+  }
+}
+
+function telemetryName(node) {
+  return node.long_name || node.short_name || node.node_id;
+}
+
+function telemetryMatches(node, search) {
+  if (!search) return true;
+  return [node.long_name, node.short_name, node.node_id].some((text) => text && text.toLowerCase().includes(search));
+}
+
+async function loadTelemetry(run) {
+  const nodes = await fetchJson(run, `/api/telemetry/latest?max_age=${TELEMETRY_LIST_AGE}`);
+  state.telemetryNodes = nodes;
+  const shown = telemetryShown(nodes);
+  if (!shown.some((node) => node.node_num === state.telemetryNode)) {
+    state.telemetryNode = shown[0]?.node_num ?? null;
+  }
+  renderIfChanged("telemetry", nodes, `${state.telemetryScope}|${state.telemetrySearch}|${state.telemetryNode}`, () => renderTelemetry(nodes));
+  if (state.telemetryNode == null) {
+    state.telemetrySeries = null;
+    renderIfChanged("telemetry-series", null, "", () => renderTelemetrySeries(null));
+    return;
+  }
+  const { range, end } = state.statsRange;
+  const params = new URLSearchParams({
+    node: shortId(state.telemetryNode),
+    range: String(range),
+    buckets: String(TELEMETRY_BUCKETS),
+    tz: String(-new Date().getTimezoneOffset()),
+  });
+  if (end != null) params.set("end", String(end));
+  const series = await fetchJson(run, `/api/telemetry/series?${params}`);
+  state.telemetrySeries = series;
+  updateRangeBars();
+  renderIfChanged("telemetry-series", series, `${state.telemetryNode}|${rangeKey()}`, () => renderTelemetrySeries(series));
+}
+
+/** Router (2), Router client (3) and Router late (11). */
+const TELEMETRY_ROUTER_ROLES = new Set([2, 3, 11]);
+
+function telemetryInScope(node) {
+  switch (state.telemetryScope) {
+    case "all": return true;
+    case "routers": return TELEMETRY_ROUTER_ROLES.has(node.role);
+    case "favorites": return Boolean(node.favorite_of?.length);
+    default: return node.gateway;
+  }
+}
+
+function telemetryShown(nodes) {
+  const search = state.telemetrySearch.trim().toLowerCase();
+  return nodes.filter((node) => telemetryInScope(node) && telemetryMatches(node, search));
+}
+
+function renderTelemetry(nodes) {
+  const shown = telemetryShown(nodes);
+  const body = $("telemetry-list");
+  body.replaceChildren();
+  const now = nowSecs();
+  let bad = 0;
+  for (const node of shown) {
+    const row = element("tr", "clickable");
+    if (node.node_num === state.telemetryNode) row.classList.add("selected");
+    row.title = "Show this node's charts";
+    row.addEventListener("click", () => {
+      state.telemetryNode = node.node_num;
+      refreshActive(true);
+    });
+
+    const name = element("td");
+    name.appendChild(element("strong", "", telemetryName(node)));
+    name.appendChild(element("span", "mono muted", ` ${node.node_id}`));
+    if (node.gateway) name.appendChild(element("span", "pill ok", "source"));
+    if (TELEMETRY_ROUTER_ROLES.has(node.role)) name.appendChild(element("span", "pill", nodeRoleLabel(node.role).toLowerCase()));
+    if (node.favorite_of?.length) {
+      const by = node.favorite_of.map((id) => {
+        const source = nodes.find((other) => other.node_id === id);
+        return source ? telemetryName(source) : gatewayLabel(id);
+      }).join(", ");
+      const star = element("span", "pill fav", `★ ${by}`);
+      star.title = `Marked as favorite in the node DB of ${by}`;
+      name.appendChild(star);
+    }
+    row.appendChild(name);
+
+    const kinds = element("td", "telemetry-kinds");
+    for (const kind of Object.keys(node.kinds)) {
+      const pill = element("span", kind === "invalid" ? "pill off" : "pill", TELEMETRY_KIND_NAMES[kind] || kind);
+      pill.title = `last ${fmtTime(node.kinds[kind].at)}${node.kinds[kind].local ? " · sent to the mux by the node itself" : ""}`;
+      kinds.appendChild(pill);
+    }
+    row.appendChild(kinds);
+    row.appendChild(telemetryFirmware(node));
+
+    row.appendChild(telemetryCell(node, ["device", "local"], "channel_utilization", fmtPercentValue));
+    row.appendChild(telemetryCell(node, ["device", "local"], "air_util_tx", fmtPercentValue));
+    row.appendChild(telemetryCell(node, ["local"], "noise_floor", fmtDbm));
+
+    const heap = element("td", "num");
+    const free = telemetryNewest(node, ["local"], "heap_free_bytes");
+    const total = node.kinds.local?.metrics?.heap_total_bytes;
+    if (free) heap.appendChild(telemetrySpan(node, free, "heap_free_bytes", total ? `${fmtBytes(free.value)} / ${fmtBytes(total)}` : fmtBytes(free.value)));
+    else heap.appendChild(element("span", "muted", "—"));
+    row.appendChild(heap);
+
+    row.appendChild(telemetryCell(node, ["device", "local", "host"], "uptime_seconds", fmtDuration));
+
+    const level = telemetryNewest(node, ["device"], "battery_level");
+    const inaVolts = telemetryNewest(node, ["power"], "ch1_voltage");
+    let battery;
+    if (level?.value === 101 && inaVolts && typeof inaVolts.value === "number") {
+      // The battery runs through the INA, not the battery pin.
+      battery = element("td", "num");
+      battery.appendChild(telemetrySpan(node, inaVolts, "ch1_voltage", `INA 1 ${fmtVolts(inaVolts.value)}`));
+      const inaAmps = telemetryNewest(node, ["power"], "ch1_current");
+      if (inaAmps && typeof inaAmps.value === "number") {
+        battery.appendChild(element("br"));
+        battery.appendChild(telemetrySpan(node, inaAmps, "ch1_current", `${fmtNum(Math.round(inaAmps.value) || 0)} mA`));
+      }
+      const pin = element("div", "muted", "pin 101 %");
+      pin.title = INA_BATTERY_NOTE;
+      battery.appendChild(pin);
+    } else {
+      battery = telemetryCell(node, ["device"], "battery_level", fmtBattery);
+      const voltage = telemetryNewest(node, ["device"], "voltage");
+      // On external power the firmware prints 0.00 or -0.00 V: no reading.
+      const noReading = level?.value === 101 && typeof voltage?.value === "number" && Math.abs(voltage.value) < 0.05;
+      if (voltage && typeof voltage.value === "number" && !noReading) {
+        battery.appendChild(element("br"));
+        battery.appendChild(telemetrySpan(node, voltage, "voltage", fmtVolts(voltage.value)));
+      }
+    }
+    row.appendChild(battery);
+
+    const queue = element("td", "num");
+    const queueSample = node.kinds.queue;
+    if (queueSample) {
+      const span = element("span", "", `${queueSample.metrics.free ?? "?"}/${queueSample.metrics.maxlen ?? "?"}`);
+      span.title = `TX queue free/size · ${fmtTime(queueSample.at)}`;
+      queue.appendChild(span);
+    } else queue.appendChild(element("span", "muted", "—"));
+    row.appendChild(queue);
+
+    const rxBad = element("td", "num");
+    const stats = node.kinds.local?.metrics;
+    if (stats && stats.num_packets_rx != null) {
+      const share = stats.num_packets_rx ? (100 * (stats.num_packets_rx_bad || 0)) / stats.num_packets_rx : 0;
+      const span = element("span", "", `${fmtNum(stats.num_packets_rx_bad || 0)} (${share.toFixed(0)}%)`);
+      span.title = `${fmtNum(stats.num_packets_rx_bad || 0)} of ${fmtNum(stats.num_packets_rx)} packets received since boot failed to decode (other presets, other networks, noise)`;
+      rxBad.appendChild(span);
+    } else rxBad.appendChild(element("span", "muted", "—"));
+    row.appendChild(rxBad);
+
+    row.appendChild(telemetrySensors(node));
+
+    const last = element("td");
+    last.appendChild(timeElement("span", "", node.last_at));
+    const silent = now - node.last_at;
+    if (node.gateway && silent > TELEMETRY_STALE_SECS) {
+      const stale = element("span", "bad-value", " · stale");
+      stale.title = `a source reports at least every minute; nothing for ${fmtDuration(silent)}`;
+      last.appendChild(stale);
+      bad += 1;
+    }
+    row.appendChild(last);
+
+    if (node.flags.length) bad += 1;
+    body.appendChild(row);
+  }
+  if (!shown.length) {
+    const row = element("tr");
+    const scopeEmpty = {
+      routers: "No router has reported telemetry in the last 7 days.",
+      favorites: "No favorite of a source has reported telemetry in the last 7 days. Favorites come from each source's node DB when it connects, and from favorites set through the mux.",
+    };
+    const cell = element("td", "muted", !nodes.length
+      ? "No telemetry yet. It is recorded from now on."
+      : state.telemetrySearch.trim() || !scopeEmpty[state.telemetryScope] ? "No node matches." : scopeEmpty[state.telemetryScope]);
+    cell.colSpan = 13;
+    row.appendChild(cell);
+    body.appendChild(row);
+  }
+  $("telemetry-count").textContent = `${shown.length} of ${nodes.length} nodes`;
+  const badLabel = $("telemetry-bad");
+  badLabel.hidden = !bad;
+  badLabel.textContent = `${bad} with values in red`;
+}
+
+function renderTelemetrySeries(series) {
+  const charts = $("telemetry-charts");
+  charts.replaceChildren();
+  const flags = $("telemetry-flags");
+  flags.replaceChildren();
+  const node = state.telemetryNodes?.find((item) => item.node_num === state.telemetryNode);
+  $("telemetry-chart-title").textContent = node ? `Charts of ${telemetryName(node)}` : "Charts";
+  if (!series) {
+    $("telemetry-chart-sub").textContent = "";
+    charts.appendChild(empty("Pick a node above."));
+    return;
+  }
+  const reboots = series.reboots.filter((at) => at >= series.start && at < series.end);
+  $("telemetry-chart-sub").textContent = `${fmtNum(series.samples)} reports${reboots.length ? ` · ${reboots.length} reboot${reboots.length === 1 ? "" : "s"} (red lines)` : ""}${series.truncated ? " · oldest left out" : ""}`;
+  if (series.flags.length) {
+    const list = element("div", "telemetry-flag-list");
+    list.appendChild(element("strong", "bad-value", `${series.flags.length} implausible value${series.flags.length === 1 ? "" : "s"} in this window: `));
+    for (const flag of series.flags.slice(-8).reverse()) {
+      const item = element("span", "bad-value", `${fmtClock(flag.at)} ${flag.kind}.${flag.field} = ${JSON.stringify(flag.value)} (${flag.why})`);
+      list.appendChild(item);
+    }
+    flags.appendChild(list);
+  }
+
+  const used = new Set();
+  const draw = (title, format, lines, increases) => {
+    const source = increases ? series.increases : series.series;
+    const present = lines
+      .map(([key, label], index) => ({ key, label, values: source[key], color: TELEMETRY_COLORS[index % TELEMETRY_COLORS.length] }))
+      .filter((line) => line.values && line.values.some((value) => value != null));
+    for (const [key] of lines) used.add(`${increases ? "i" : "s"}:${key}`);
+    if (!present.length) return;
+    charts.appendChild(gaugeChart({ title, format, lines: present, series, reboots, increases }));
+  };
+  for (const chart of TELEMETRY_CHARTS) draw(chart.title, chart.format, chart.lines, Boolean(chart.increases));
+
+  // Everything else the node sent, one chart per kind.
+  const rest = new Map();
+  for (const [prefix, source] of [["s", series.series], ["i", series.increases]]) {
+    for (const key of Object.keys(source)) {
+      if (used.has(`${prefix}:${key}`) || TELEMETRY_UNCHARTED.test(key)) continue;
+      const kind = key.split(".")[0];
+      const group = `${prefix}:${kind}`;
+      if (!rest.has(group)) rest.set(group, []);
+      rest.get(group).push([key, key.slice(kind.length + 1)]);
+    }
+  }
+  for (const [group, lines] of rest) {
+    const [prefix, kind] = group.split(":");
+    const name = TELEMETRY_KIND_NAMES[kind] || kind;
+    draw(prefix === "i" ? `${name} counters per bucket` : `Other ${name} fields`, fmtDecimal, lines, prefix === "i");
+  }
+  if (!charts.childElementCount) charts.appendChild(empty("No telemetry from this node in this window."));
+}
+
+/** Round axis bounds and ticks covering min..max. */
+function gaugeTicks(min, max) {
+  // Means of a constant can differ in the last bits; that is one value.
+  if (max - min <= Math.max(Math.abs(min), Math.abs(max)) * 1e-9) {
+    const pad = Math.abs(min) * 0.1 || 1;
+    min -= pad;
+    max += pad;
+  }
+  const raw = (max - min) / 4;
+  const power = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * power).find((candidate) => candidate >= raw);
+  const low = Math.floor(min / step) * step;
+  const ticks = [];
+  for (let index = 0; index <= 12; index += 1) {
+    const value = Number((low + index * step).toPrecision(12));
+    ticks.push(value);
+    if (value >= max - step * 0.001 && ticks.length >= 2) break;
+  }
+  return ticks;
+}
+
+/**
+ * A line chart of measured values (not counts): its own y range, gaps where
+ * the node was silent for long, dots where a point stands alone, and red
+ * lines where the node rebooted. Hover shows every line's value.
+ */
+function gaugeChart({ title, format, lines, series, reboots, increases }) {
+  const box = element("div", "telemetry-chart");
+  const head = element("div", "telemetry-chart-head");
+  head.appendChild(element("h3", "", title));
+  const legend = element("div", "telemetry-legend");
+  for (const line of lines) {
+    const entry = element("span");
+    const swatch = element("span", "swatch");
+    swatch.style.background = line.color;
+    entry.appendChild(swatch);
+    entry.appendChild(textNode(` ${line.label}`));
+    legend.appendChild(entry);
+  }
+  head.appendChild(legend);
+  box.appendChild(head);
+  const wrap = element("div", "tchart");
+  wrap.style.height = `${PANEL_HEIGHT}px`;
+  const tip = element("div", "tchart-tip");
+  tip.hidden = true;
+  wrap.appendChild(tip);
+  box.appendChild(wrap);
+
+  const ctx = { wrap, tip, width: 0, svg: null, layout: null };
+  const slots = series.slots;
+  const count = slots.length;
+  const join = Math.max(1, Math.ceil(TELEMETRY_JOIN_SECS / series.step));
+  const draw = () => {
+    const width = wrap.clientWidth;
+    if (!width) return;
+    ctx.width = width;
+    const height = PANEL_HEIGHT;
+    const values = lines.flatMap((line) => line.values.filter((value) => value != null));
+    const ticks = gaugeTicks(Math.min(...values), Math.max(...values));
+    const low = ticks[0];
+    const high = ticks[ticks.length - 1];
+    const left = CHART_PAD.left + 14;
+    const right = width - CHART_PAD.right;
+    const plotTop = CHART_PAD.top;
+    const bottom = height - CHART_PAD.bottom;
+    const slotWidth = (right - left) / Math.max(1, count);
+    const x = (slot) => left + (slot + 0.5) * slotWidth;
+    const y = (value) => bottom - ((value - low) / (high - low || 1)) * (bottom - plotTop);
+    const svg = svgEl("svg", { width, height, role: "img", "aria-label": `${title}: ${lines.map((line) => line.label).join(", ")}` });
+    for (const tick of ticks) {
+      svg.appendChild(svgEl("line", { class: "grid", x1: left, x2: right, y1: y(tick), y2: y(tick) }));
+      const label = svgEl("text", { x: left - 6, y: y(tick) + 3, "text-anchor": "end" });
+      label.textContent = format(tick);
+      svg.appendChild(label);
+    }
+    const multiDay = series.end - series.start > 86400;
+    const every = Math.max(1, Math.ceil(count / Math.max(2, Math.floor((right - left) / 80))));
+    slots.forEach((start, slot) => {
+      if (slot % every !== 0) return;
+      const label = svgEl("text", { x: x(slot), y: height - 6, "text-anchor": slot === 0 ? "start" : "middle" });
+      const date = new Date(start * 1000);
+      label.textContent = multiDay
+        ? date.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+        : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      svg.appendChild(label);
+    });
+    for (const at of reboots) {
+      const px = left + ((at - series.start) / series.step) * slotWidth;
+      const mark = svgEl("line", { class: "reboot", x1: px, x2: px, y1: plotTop, y2: bottom });
+      const note = svgEl("title");
+      note.textContent = `reboot ≈ ${fmtTime(at)}`;
+      mark.appendChild(note);
+      svg.appendChild(mark);
+    }
+    for (const line of lines) {
+      // Join points up to `join` buckets apart; a longer gap is a silence.
+      let path = "";
+      let previous = -Infinity;
+      const lonely = [];
+      line.values.forEach((value, slot) => {
+        if (value == null) return;
+        const point = `${x(slot).toFixed(1)},${y(value).toFixed(1)}`;
+        path += slot - previous <= join ? ` L${point}` : ` M${point}`;
+        previous = slot;
+      });
+      line.values.forEach((value, slot) => {
+        if (value == null) return;
+        const before = line.values.slice(Math.max(0, slot - join), slot).some((item) => item != null);
+        const after = line.values.slice(slot + 1, slot + 1 + join).some((item) => item != null);
+        if (!before && !after) lonely.push(slot);
+      });
+      if (path) svg.appendChild(svgEl("path", { d: path.trim(), fill: "none", stroke: line.color, "stroke-width": 1.6, "stroke-linejoin": "round" }));
+      for (const slot of lonely) svg.appendChild(svgEl("circle", { cx: x(slot), cy: y(line.values[slot]), r: 2.5, fill: line.color }));
+    }
+    // Buckets holding an implausible value get a red ring on that line.
+    for (const flag of series.flags) {
+      const line = lines.find((item) => item.key === `${flag.kind}.${flag.field}`);
+      const slot = Math.floor((flag.at - series.start) / series.step);
+      if (!line || slot < 0 || slot >= count || line.values[slot] == null) continue;
+      const ring = svgEl("circle", { class: "flagged", cx: x(slot), cy: y(line.values[slot]), r: 5 });
+      const note = svgEl("title");
+      note.textContent = `${fmtClock(flag.at)}: ${JSON.stringify(flag.value)} · ${flag.why}`;
+      ring.appendChild(note);
+      svg.appendChild(ring);
+    }
+    svg.appendChild(svgEl("line", { class: "axis", x1: left, x2: right, y1: bottom, y2: bottom }));
+    const cross = svgEl("line", { class: "cross", y1: plotTop, y2: bottom, visibility: "hidden" });
+    svg.appendChild(cross);
+    ctx.svg?.remove();
+    wrap.insertBefore(svg, tip);
+    ctx.svg = svg;
+    ctx.layout = { left, slotWidth, cross, x };
+  };
+  const observer = new ResizeObserver(() => {
+    if (wrap.clientWidth && wrap.clientWidth !== ctx.width) draw();
+  });
+  observer.observe(wrap);
+  wrap._chart = { observer };
+
+  wrap.addEventListener("pointermove", (event) => {
+    if (!ctx.layout) return;
+    const { left, slotWidth, cross, x } = ctx.layout;
+    const px = event.clientX - ctx.svg.getBoundingClientRect().left;
+    const slot = Math.max(0, Math.min(count - 1, Math.floor((px - left) / slotWidth)));
+    cross.setAttribute("x1", x(slot));
+    cross.setAttribute("x2", x(slot));
+    cross.setAttribute("visibility", "visible");
+    tip.replaceChildren();
+    const start = slots[slot];
+    tip.appendChild(element("div", "tip-title", `${fmtClock(start)} – ${fmtClock(start + series.step)}${increases ? " · growth" : " · mean"}`));
+    for (const line of lines) {
+      const row = element("div", "tip-row");
+      const swatch = element("span", "swatch");
+      swatch.style.background = line.color;
+      row.appendChild(swatch);
+      row.appendChild(element("span", "", line.label));
+      const value = line.values[slot];
+      row.appendChild(element("b", value == null ? "muted" : "", value == null ? "—" : format(value)));
+      tip.appendChild(row);
+    }
+    const near = reboots.filter((at) => at >= start && at < start + series.step);
+    if (near.length) tip.appendChild(element("div", "tip-note bad-value", `rebooted ≈ ${fmtClock(near[0])}`));
+    tip.hidden = false;
+    const tipWidth = tip.offsetWidth;
+    const room = wrap.clientWidth;
+    tip.style.left = `${Math.max(0, Math.min(room - tipWidth, x(slot) + 12 > room - tipWidth ? x(slot) - tipWidth - 12 : x(slot) + 12))}px`;
+  });
+  wrap.addEventListener("pointerleave", () => {
+    tip.hidden = true;
+    ctx.layout?.cross.setAttribute("visibility", "hidden");
+  });
+  return box;
+}
+
+/** Latest telemetry of one source, for its card on the Sources tab. */
+function sourceTelemetryLine(node) {
+  const line = element("div", "node-meta source-telemetry");
+  const add = (label, kinds, field, format) => {
+    const found = telemetryNewest(node, kinds, field);
+    if (!found) return;
+    const item = element("span");
+    item.appendChild(element("b", "", `${label}: `));
+    item.appendChild(telemetrySpan(node, found, field, typeof found.value === "number" ? format(found.value) : String(found.value)));
+    line.appendChild(item);
+  };
+  add("Ch util", ["device", "local"], "channel_utilization", fmtPercentValue);
+  add("Airtime TX", ["device", "local"], "air_util_tx", fmtPercentValue);
+  add("Noise floor", ["local"], "noise_floor", fmtDbm);
+  const free = telemetryNewest(node, ["local"], "heap_free_bytes");
+  if (free) {
+    const item = element("span");
+    item.appendChild(element("b", "", "Heap free: "));
+    const total = node.kinds.local?.metrics?.heap_total_bytes;
+    item.appendChild(telemetrySpan(node, free, "heap_free_bytes", total ? `${fmtBytes(free.value)} / ${fmtBytes(total)}` : fmtBytes(free.value)));
+    line.appendChild(item);
+  }
+  add("Uptime", ["device", "local"], "uptime_seconds", fmtDuration);
+  add("Battery", ["device"], "battery_level", fmtBattery);
+  add("Voltage", ["device"], "voltage", fmtVolts);
+  add("Queue free", ["queue"], "free", (value) => `${value}/${node.kinds.queue?.metrics?.maxlen ?? "?"}`);
+  add("Reboots", ["myinfo"], "reboot_count", fmtNum);
+  add("Node DB", ["myinfo"], "nodedb_count", fmtNum);
+  const silent = nowSecs() - node.last_at;
+  const when = element("span");
+  when.appendChild(element("b", "", "Last report: "));
+  when.appendChild(timeElement("span", "", node.last_at));
+  if (silent > TELEMETRY_STALE_SECS) when.appendChild(element("span", "bad-value", " · stale"));
+  line.appendChild(when);
+  const open = element("button", "button", "Telemetry charts");
+  open.type = "button";
+  open.addEventListener("click", () => {
+    state.telemetryNode = node.node_num;
+    state.telemetryScope = "gateways";
+    selectTab("telemetry");
+  });
+  line.appendChild(open);
+  return line;
+}
+
 /* ---------- Large chart view ---------- */
 
 let chartViewToken = 0;
@@ -1388,6 +2421,8 @@ function bindChartView() {
   buildRangeBar($("stats-range-mt"));
   buildRangeBar($("stats-range-jraw"));
   buildRangeBar($("chart-dialog-range"));
+  buildRangeBar($("telemetry-range"));
+  buildRangeBar($("nexus-range"));
   state.statsRange = { range: storedStatsRange(), end: null };
   updateRangeBars();
   const dialog = $("chart-dialog");
@@ -1471,10 +2506,10 @@ function renderTopNodes(nodes) {
 
 /** Distinct slice colours; anything beyond these is folded into the remainder slice. */
 const PIE_COLORS = [
-  "#b4befe", "#89b4fa", "#f9e2af", "#cba6f7", "#f38ba8", "#74c7ec", "#fab387",
-  "#89dceb", "#a6e3a1", "#f5c2e7", "#94e2d5", "#eba0ac", "#f2cdcd", "#f5e0dc",
+  "var(--lavender)", "var(--blue)", "var(--yellow)", "var(--mauve)", "var(--red)", "var(--sapphire)", "var(--peach)",
+  "var(--sky)", "var(--green)", "var(--pink)", "var(--teal)", "var(--maroon)", "var(--flamingo)", "var(--rosewater)",
 ];
-const PIE_REMAINDER_COLOR = "#585b70";
+const PIE_REMAINDER_COLOR = "var(--surface2)";
 
 /**
  * Draw a pie of `buckets` out of `total` packets. Whatever the buckets do not
@@ -1956,7 +2991,7 @@ function traceEndpoints(trace) {
  * Unknown hops are distinct nodes and are never collapsed.
  */
 function traceHops(start, route, end, snrs) {
-  const all = [start, ...route, end];
+  const all = end == null ? [start, ...route] : [start, ...route, end];
   const hops = [];
   all.forEach((node, index) => {
     const previous = hops.length ? hops[hops.length - 1].node : null;
@@ -1966,11 +3001,24 @@ function traceHops(start, route, end, snrs) {
   return hops;
 }
 
+/**
+ * Where a route ends as far as the mux knows. It reached `end` only when our
+ * receiver is that node; otherwise the receiver heard it on the way, and
+ * nothing after the receiver has happened yet (or we cannot know it did).
+ */
+function traceRouteEnd(trace, end) {
+  const receiver = nodeNumFromId(trace.receiver);
+  if (receiver === Number(end)) return { node: end, reached: true };
+  return { node: receiver, reached: false, goal: end };
+}
+
+/** `end` is a `traceRouteEnd` result, or a node the route surely reached. */
 function renderTraceGraph(container, title, start, route, end, snrs) {
+  const routeEnd = typeof end === "object" && end !== null ? end : { node: end, reached: true };
   const block = element("div");
-  block.appendChild(element("div", "trace-graph-title", title));
+  block.appendChild(element("div", "trace-graph-title", routeEnd.reached ? title : `${title} (so far)`));
   const graph = element("div", "trace-graph");
-  const hops = traceHops(start, route, end, snrs);
+  const hops = traceHops(start, route, routeEnd.node, snrs);
   hops.forEach((hop, index) => {
     if (index > 0) {
       const link = element("div", "trace-link");
@@ -1987,15 +3035,26 @@ function renderTraceGraph(container, title, start, route, end, snrs) {
       graph.appendChild(link);
     }
     const classes = ["trace-node"];
+    const last = index === hops.length - 1;
     if (index === 0) classes.push("start");
-    if (index === hops.length - 1) classes.push("end");
+    if (last && routeEnd.reached) classes.push("end");
+    else if (last && routeEnd.node != null) classes.push("heard");
     const unknown = traceNodeUnknown(hop.node);
     if (unknown) classes.push("unknown");
     const box = element("div", classes.join(" "), traceNodeLabel(hop.node));
     box.title = unknown ? "hop did not identify itself (0xffffffff)" : shortId(hop.node);
+    if (last && !routeEnd.reached && routeEnd.node != null) box.title += " · our receiver heard it here";
     graph.appendChild(box);
   });
   block.appendChild(graph);
+  if (!routeEnd.reached) {
+    const where = routeEnd.node != null ? `Heard by ${traceNodeLabel(routeEnd.node)} on its way` : "On its way";
+    block.appendChild(element(
+      "div",
+      "trace-empty",
+      `${where} to ${traceNodeLabel(routeEnd.goal)}. The rest of the route is not known.`,
+    ));
+  }
   container.appendChild(block);
 }
 
@@ -2032,16 +3091,19 @@ function renderTraces(traces) {
     details.appendChild(summary);
 
     const graphs = element("div", "trace-graphs");
+    // A reply carries the whole way there; the way back, and a request's way
+    // there, only reach their end when our receiver is that end.
     renderTraceGraph(
       graphs,
-      isReply ? "Direct route" : "Direct route (so far)",
+      "Direct route",
       requester,
       trace.route,
-      target,
+      isReply ? target : traceRouteEnd(trace, target),
       trace.snr_towards,
     );
-    if (trace.route_back.length) {
-      renderTraceGraph(graphs, "Back route", target, trace.route_back, requester, trace.snr_back);
+    const backEnd = isReply ? traceRouteEnd(trace, requester) : null;
+    if (isReply && (trace.route_back.length || backEnd.node != null)) {
+      renderTraceGraph(graphs, "Back route", target, trace.route_back, backEnd, trace.snr_back);
     } else {
       const emptyBack = element("div");
       emptyBack.appendChild(element("div", "trace-graph-title", "Back route"));
@@ -2218,7 +3280,7 @@ function renderMeshCoreTraces(entries) {
   }
 }
 
-function renderSources(sources) {
+function renderSources(sources, telemetry = []) {
   const list = $("sources-list");
   list.innerHTML = "";
   $("sources-count").textContent = `${sources.length} sources`;
@@ -2272,6 +3334,8 @@ function renderSources(sources) {
       add("PlatformIO", node.pio_env);
     }
     if (source.topics && source.topics.length) add("Topics", source.topics.join(", "));
+    const reported = node?.node_num != null && telemetry.find((item) => item.node_num === node.node_num);
+    if (reported) details.appendChild(sourceTelemetryLine(reported));
 
     if (source.kind === "physical") {
       const clients = Array.isArray(source.clients) ? source.clients : [];
@@ -2500,15 +3564,15 @@ function fmtFreqError(value) {
 }
 
 const RELAY_METRICS = [
-  { key: "rssi", label: "RSSI", color: "#89b4fa", format: (value) => fmtRssi(value) },
-  { key: "snr", label: "SNR", color: "#a6e3a1", format: (value) => fmtSnr(value) },
-  { key: "frequency_error", label: "Δf", color: "#f9e2af", format: fmtFreqError, centerZero: true },
+  { key: "rssi", label: "RSSI", color: "var(--blue)", format: (value) => fmtRssi(value) },
+  { key: "snr", label: "SNR", color: "var(--green)", format: (value) => fmtSnr(value) },
+  { key: "frequency_error", label: "Δf", color: "var(--yellow)", format: fmtFreqError, centerZero: true },
 ];
 
 const SIGNAL_METRICS = [
-  { key: "rx_rssi", label: "RSSI", color: "#89b4fa", format: (value) => fmtRssi(value) },
-  { key: "rx_snr", label: "SNR", color: "#a6e3a1", format: (value) => fmtSnr(value) },
-  { key: "rx_frequency_error", label: "Δf", color: "#f9e2af", format: fmtFreqError, centerZero: true },
+  { key: "rx_rssi", label: "RSSI", color: "var(--blue)", format: (value) => fmtRssi(value) },
+  { key: "rx_snr", label: "SNR", color: "var(--green)", format: (value) => fmtSnr(value) },
+  { key: "rx_frequency_error", label: "Δf", color: "var(--yellow)", format: fmtFreqError, centerZero: true },
 ];
 
 function directNodeLabel(node) {
@@ -3031,6 +4095,7 @@ const PACKET_FILTER_IDS = [
   "packet-gateway",
   "packet-source",
   "packet-decrypted",
+  "packet-okmqtt",
 ];
 
 /** Filters shown for the MeshCore and Reticulum packet lists. */
@@ -3184,7 +4249,7 @@ function renderPacketHead(family) {
   row.innerHTML = "";
   const labels =
     family === "mt"
-      ? ["Time", "From", "To", "Protocol", "Contents", "Channel", "Gateways", "Bytes", "SNR", "RSSI", "Source"]
+      ? ["Time", "From", "To", "Protocol", "Contents", "Channel", "Gateways", "Bytes", "SNR", "RSSI", "MQTT ok", "Source"]
       : JRAW_PACKET_COLUMNS[family];
   labels.forEach((label, index) => {
     const numeric = ["Bytes", "SNR", "RSSI"].includes(label) ? "num" : "";
@@ -3286,6 +4351,7 @@ async function loadPackets(run) {
   if (state.packetGateway) params.set("gateway", state.packetGateway);
   if (state.packetSource) params.set("source", state.packetSource);
   if (state.packetDecrypted) params.set("decrypted", state.packetDecrypted);
+  if (state.packetOkMqtt) params.set("ok_to_mqtt", state.packetOkMqtt);
   params.set("limit", String(packetLimitFor(`mt|${params}`)));
   const packets = await fetchJson(run, `/api/packets?${params}`);
   renderIfChanged("packets", packets, `mt|${params}|${state.nodeNamesVersion}`, () => {
@@ -3431,7 +4497,7 @@ function renderJrawPackets(frames, family, filtered) {
     } else {
       add(element("td", "", frame.route_name || "—"));
       add(element("td", "", frame.payload_name || frame.kind_name));
-      add(element("td", "", frame.node_name || "—"));
+      add(reticulumNameCell(frame));
       const destination = element("td", "mono", frame.destination_hash ? `${frame.destination_hash.slice(0, 16)}…` : "—");
       if (frame.destination_hash) destination.title = frame.destination_hash;
       add(destination);
@@ -3455,6 +4521,80 @@ function jrawContents(frame) {
   if (frame.trace_tag != null) return `trace #${Number(frame.trace_tag).toString(16).padStart(8, "0")}`;
   if (frame.payload_name === "TXT_MSG" || frame.payload_name === "GRP_TXT") return "encrypted";
   return "—";
+}
+
+/** Why RNS would reject a Reticulum announce, or null when it is valid. */
+function announceProblem(announce, frame = null) {
+  if (!announce) {
+    return frame && frame.kind === 2 && frame.route_name === "ANNOUNCE"
+      ? "marked ANNOUNCE but too short to hold a key, name hash, random hash and signature"
+      : null;
+  }
+  const problems = [];
+  if (!announce.destination_valid) problems.push("destination hash does not match the announced key and name");
+  if (!announce.signature_valid) problems.push("signature does not verify");
+  return problems.length ? `RNS would reject this announce: ${problems.join("; ")}` : null;
+}
+
+/** Name column of the Reticulum packet list: name and destination type. */
+function reticulumNameCell(frame) {
+  const announce = frame.announce;
+  const problem = announceProblem(announce, frame);
+  const cell = element("td", problem ? "bad-value" : "");
+  cell.appendChild(textNode(frame.node_name || (announce && announce.app ? "" : "—")));
+  if (announce && announce.app) {
+    cell.appendChild(element("span", "muted", `${frame.node_name ? " · " : ""}${announce.app}`));
+  }
+  if (problem) {
+    cell.appendChild(textNode(" ⚠ invalid"));
+    cell.title = problem;
+  } else if (announce) {
+    cell.title = announce.aspect || `unknown destination type (name hash ${announce.name_hash})`;
+  }
+  return cell;
+}
+
+/**
+ * Problem with a time an announce carries. Path responses and relays repeat
+ * an announce unchanged, so an old time is normal; a future one is not.
+ */
+function announceTimeProblem(at, receivedAt) {
+  const problem = timeProblem(at);
+  if (problem) return problem;
+  const ahead = Number(at) - Number(receivedAt);
+  if (receivedAt && ahead > RX_TIME_SKEW_SECS) return `${fmtDuration(ahead)} after it was received`;
+  return null;
+}
+
+/** A time an announce carries, with how long before reception it was. */
+function announceTimeText(at, receivedAt) {
+  const before = Number(receivedAt) - Number(at);
+  if (!receivedAt || !Number.isFinite(before) || before < 60) return fmtTime(at);
+  return `${fmtTime(at)} (${fmtDuration(before)} before reception)`;
+}
+
+/** Detail rows of a decoded Reticulum announce. */
+function addAnnounceDetails(add, frame) {
+  const announce = frame.announce;
+  if (!announce) return;
+  add("destination type", announce.app ? `${announce.app} (${announce.aspect})` : `unknown (name hash ${announce.name_hash})`);
+  const problem = announceProblem(announce);
+  add("announce", problem ? "invalid" : "valid signature and destination hash", problem);
+  add("identity", announce.identity_hash);
+  const sentProblem = announceTimeProblem(announce.emitted_at, frame.received_at);
+  add("announced at", announceTimeText(announce.emitted_at, frame.received_at), sentProblem ? `sender clock: ${sentProblem}` : null);
+  if (announce.ratchet) add("ratchet", "included");
+  for (const field of announce.fields || []) {
+    let value = field.value;
+    let problem = field.problem || null;
+    if (field.at != null) {
+      value = announceTimeText(field.at, frame.received_at);
+      const clockProblem = announceTimeProblem(field.at, frame.received_at);
+      if (clockProblem && !problem) problem = `timestamp ${clockProblem}`;
+    }
+    add(field.label, value, problem);
+  }
+  add("app data", `${announce.app_data_len} B`);
 }
 
 /**
@@ -3570,7 +4710,7 @@ function renderPackets(packets) {
   if (!packets.length) {
     const row = document.createElement("tr");
     const cell = element("td", "muted", "No matching packets.");
-    cell.colSpan = 11;
+    cell.colSpan = 12;
     row.appendChild(cell);
     body.appendChild(row);
     return;
@@ -3593,6 +4733,7 @@ function renderPackets(packets) {
     row.appendChild(element("td", "num", fmtBytes(packet.bytes)));
     row.appendChild(element("td", "num", fmtSnr(packet.rx_snr)));
     row.appendChild(element("td", "num", fmtRssi(packet.rx_rssi)));
+    row.appendChild(packetOkMqttElement("td", packet));
 
     const source = element("td", "muted");
     source.appendChild(
@@ -3661,6 +4802,8 @@ function nodeSortValue(node, key) {
     case "channel": return sortNumber(node.channel);
     case "position": return nodePosition(node).state === "ok" ? 1 : 0;
     case "via": return (node.gateways || "").toLowerCase();
+    case "idkind": return node.key_shared ? 0 : node.id_kind === "2.8" ? 3 : node.id_kind === "legacy" ? 2 : 1;
+    case "okmqtt": return node.ok_to_mqtt == null ? 0 : node.ok_to_mqtt ? 2 : 1;
     default: return 0;
   }
 }
@@ -3715,6 +4858,280 @@ function populateNodeFilters() {
   syncSelect($("node-channel-filter"), "All channels", channelOptions, state.nodeChannel);
 }
 
+/** Whether a node was renumbered by its move to 2.8: its key also shows up under crc32(key) or an old number. */
+function nodeRenumbered(node) {
+  if (node.key_shared || !node.key_twins?.length) return false;
+  return node.id_kind === "2.8" || node.key_twins.includes(node.key_num);
+}
+
+function nodeIdKindMatches(node, wanted) {
+  switch (wanted) {
+    case "": return true;
+    case "renumbered": return nodeRenumbered(node);
+    case "shared": return Boolean(node.key_shared);
+    default: return node.id_kind === wanted;
+  }
+}
+
+/** The NodeID cell: 2.8+ / legacy / —, with the old or new number and shared keys. */
+function nodeIdKindElement(tag, node) {
+  const cell = element(tag, "");
+  const lines = [];
+  if (node.id_kind === "2.8") {
+    cell.appendChild(element("span", "id-28", "2.8+"));
+    lines.push(`NodeNum ${shortId(node.num)} is the CRC-32 of its public key, as Meshtastic 2.8+ sets it.`);
+  } else if (node.id_kind === "legacy") {
+    cell.appendChild(element("span", "muted", "legacy"));
+    lines.push(`NodeNum ${shortId(node.num)} is not the CRC-32 of its key (${shortId(node.key_num)}): firmware before 2.8, which takes it from the MAC address.`);
+  } else {
+    cell.appendChild(element("span", "muted", "—"));
+    lines.push("No public key known for this node, so its NodeID kind cannot be told.");
+  }
+  if (node.key_shared) {
+    const others = node.key_twins.length;
+    cell.appendChild(element("span", "bad-value", ` ⚠ key shared ×${others + 1}`));
+    lines.push(`Its public key is also used by ${others} other NodeNum${others === 1 ? "" : "s"} (${node.key_twins.map(shortId).join(", ")}) that are not this node's old or 2.8+ number: a copied key or cloned config. Direct messages and PKI to these nodes cannot be told apart.`);
+  } else if (node.key_twins?.length) {
+    const other = node.key_twins[0];
+    const text = node.id_kind === "2.8" ? ` was ${shortId(other)}` : ` → ${shortId(other)}`;
+    cell.appendChild(element("span", "muted", text));
+    lines.push(node.id_kind === "2.8"
+      ? `Before 2.8 this node was ${shortId(other)}: same key, and that number is not derived from it.`
+      : `This node moved to 2.8 and is now ${shortId(other)}, the CRC-32 of the same key.`);
+  }
+  cell.title = lines.join(" ");
+  return cell;
+}
+
+function nodeOkMqttMatches(node, wanted) {
+  switch (wanted) {
+    case "": return true;
+    case "yes": return node.ok_to_mqtt === true;
+    case "no": return node.ok_to_mqtt === false;
+    case "unknown": return node.ok_to_mqtt == null;
+    case "changed": return Number(node.ok_to_mqtt_changes || 0) > 0;
+    default: return true;
+  }
+}
+
+/** The node's OK to MQTT setting, from the last packet it sent that carries the flag. */
+function nodeOkMqttElement(tag, node) {
+  const cell = element(tag, "");
+  if (node.ok_to_mqtt == null) {
+    cell.appendChild(element("span", "muted", "—"));
+    cell.title = "Unknown: no decoded packet with the OK to MQTT flag heard from this node (NodeInfo replies do not count, a 2.8 relay may send them in its name).";
+    return cell;
+  }
+  cell.appendChild(node.ok_to_mqtt ? element("span", "mqtt-ok", "✓ OK") : element("span", "muted", "✗ not OK"));
+  const changes = Number(node.ok_to_mqtt_changes || 0);
+  if (changes) cell.appendChild(element("span", "muted", ` ↺${changes}`));
+  const lines = [
+    node.ok_to_mqtt
+      ? "The node allows MQTT uplink of its packets (config_ok_to_mqtt on)."
+      : "The node asks gateways not to upload its packets to public MQTT brokers (config_ok_to_mqtt off).",
+    `From its last packet with the flag, ${fmtTime(node.ok_to_mqtt_at)}.`,
+  ];
+  if (changes) lines.push(`The setting changed ${changes}× between its packets.`);
+  cell.title = lines.join(" ");
+  return cell;
+}
+
+/** A packet's OK to MQTT flag; amber when it reached us through MQTT without it. */
+function packetOkMqttElement(tag, packet) {
+  const viaMqtt = packet.source === "mqtt" || packet.via_mqtt;
+  switch (packet.ok_to_mqtt) {
+    case "yes": {
+      const cell = element(tag, "mqtt-ok", "✓");
+      cell.title = "The sender allows MQTT uplink of this packet (Data bitfield bit 0 set).";
+      return cell;
+    }
+    case "no": {
+      const cell = element(tag, viaMqtt ? "warn-value" : "muted", "✗");
+      cell.title = viaMqtt
+        ? "Not OK to MQTT, yet it came through MQTT: the gateway uploaded its own packet, uses a private broker, or ignores the flag (a NodeInfo reply may also carry a 2.8 relay's setting)."
+        : "The sender does not allow MQTT uplink of this packet (Data bitfield bit 0 clear).";
+      return cell;
+    }
+    case "unset": {
+      const cell = element(tag, viaMqtt ? "warn-value" : "muted", "no flag");
+      cell.title = "The packet has no bitfield (older firmware or a module that leaves it out); gateways treat it as not OK to MQTT.";
+      return cell;
+    }
+    default: {
+      const cell = element(tag, "muted", "?");
+      cell.title = "Unknown: the flag travels inside the encrypted payload, and this packet stayed encrypted.";
+      return cell;
+    }
+  }
+}
+
+/** Groups of nodes that use the same public key without being one renumbered node. */
+function duplicateKeyGroups(nodes) {
+  const groups = new Map();
+  for (const node of nodes) {
+    if (!node.key_shared || !node.public_key) continue;
+    if (!groups.has(node.public_key)) groups.set(node.public_key, []);
+    groups.get(node.public_key).push(node);
+  }
+  const heard = (node) => sortNumber(node.last_heard);
+  return [...groups.entries()]
+    .map(([key, members]) => ({ key, members: members.sort((a, b) => heard(b) - heard(a)) }))
+    .sort((a, b) => b.members.length - a.members.length || heard(b.members[0]) - heard(a.members[0]));
+}
+
+function renderDuplicateKeys(nodes) {
+  const box = $("nodes-dupkeys");
+  box.innerHTML = "";
+  const groups = duplicateKeyGroups(nodes);
+  if (!groups.length) return;
+  const total = groups.reduce((sum, group) => sum + group.members.length, 0);
+  const details = document.createElement("details");
+  details.open = state.dupKeysOpen;
+  details.addEventListener("toggle", () => {
+    state.dupKeysOpen = details.open;
+  });
+  const summary = document.createElement("summary");
+  summary.appendChild(element("span", "bad-value", `⚠ Duplicate keys: ${fmtNum(groups.length)} key${groups.length === 1 ? "" : "s"} on ${fmtNum(total)} nodes`));
+  summary.appendChild(element("span", "muted", " · all nodes, filters do not apply"));
+  details.appendChild(summary);
+  details.appendChild(element("p", "dupkey-note",
+    "These NodeNums announce the same public key and are not one node's old and 2.8+ numbers: a copied key, a cloned config or a firmware image with a key baked in. Each of them can read PKI direct messages meant for the others. Their owners should regenerate the key (Security settings → Regenerate private key)."));
+  const week = Date.now() / 1000 - 7 * 86400;
+  for (const { key, members } of groups) {
+    const card = element("div", "dupkey-card");
+    const head = element("div", "dupkey-head");
+    const keyLabel = element("span", "mono", `Key ${key.slice(0, 16)}…`);
+    keyLabel.title = key;
+    head.appendChild(keyLabel);
+    const recent = members.filter((node) => Number(node.last_heard) >= week).length;
+    head.appendChild(element("b", "", `×${members.length} NodeNums`));
+    head.appendChild(element("span", "muted", `${recent} heard in the last 7 days`));
+    const hardware = [...new Set(members.map((node) => node.hardware).filter((value) => value && value !== "UNKNOWN"))];
+    if (hardware.length === 1 && members.every((node) => node.hardware === hardware[0])) {
+      head.appendChild(element("span", "", `all ${hardware[0]}`));
+    } else if (hardware.length) {
+      head.appendChild(element("span", "muted", hardware.join(", ")));
+    }
+    const target = members[0].key_num;
+    if (target != null) {
+      const owner = members.find((node) => node.num === target);
+      const clash = element("span", "bad-value",
+        owner
+          ? `on 2.8 the rest become ${shortId(target)} too, which ${nodeLabel(owner)} already uses`
+          : `on 2.8 all of them become ${shortId(target)} and clash`);
+      clash.title = "Meshtastic 2.8+ sets the NodeNum to the CRC-32 of the public key, so nodes with one key get one number.";
+      head.appendChild(clash);
+    }
+    card.appendChild(head);
+    const wrap = element("div", "table-wrap");
+    const table = element("table", "detail-table");
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    for (const label of ["Node", "ID", "Hardware", "Role", "Last heard", "Gateways", "Position", "MQTT ok"]) headRow.appendChild(element("th", "", label));
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+    const tbody = document.createElement("tbody");
+    for (const node of members) {
+      const row = document.createElement("tr");
+      row.tabIndex = 0;
+      row.setAttribute("aria-haspopup", "dialog");
+      row.setAttribute("aria-label", `Open details for ${clean(nodeLabel(node))}`);
+      row.addEventListener("click", () => openNodeDialog(node.num));
+      row.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        openNodeDialog(node.num);
+      });
+      row.appendChild(element("td", "", nodeLabel(node)));
+      row.appendChild(element("td", "mono", node.node_id || shortId(node.num)));
+      row.appendChild(element("td", "muted", node.hardware || "—"));
+      row.appendChild(element("td", "", nodeRoleLabel(node.role)));
+      row.appendChild(timeElement("td", "", node.last_heard));
+      // A count keeps the rows short; the names are in the tooltip.
+      const gatewayCount = (node.gateways || "").split(",").filter(Boolean).length;
+      const gateways = element("td", "", gatewayCount
+        ? `${gatewayCount} gateway${gatewayCount === 1 ? "" : "s"}`
+        : (node.via_mqtt ? "MQTT" : "LoRa"));
+      if (gatewayCount) gateways.title = gatewayLabels(node.gateways);
+      row.appendChild(gateways);
+      const position = element("td", "");
+      position.appendChild(positionContent(node));
+      row.appendChild(position);
+      row.appendChild(nodeOkMqttElement("td", node));
+      tbody.appendChild(row);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    card.appendChild(wrap);
+    details.appendChild(card);
+  }
+  box.appendChild(details);
+}
+
+/** Counts of NodeID kinds over `nodes`, for the stats line. */
+function nodeIdStats(nodes) {
+  const stats = { total: nodes.length, modern: 0, legacy: 0, unknown: 0, renumbered: 0, shared: 0, sharedKeys: new Set(), mqttYes: 0, mqttNo: 0 };
+  for (const node of nodes) {
+    if (node.ok_to_mqtt === true) stats.mqttYes += 1;
+    else if (node.ok_to_mqtt === false) stats.mqttNo += 1;
+    if (node.id_kind === "2.8") stats.modern += 1;
+    else if (node.id_kind === "legacy") stats.legacy += 1;
+    else stats.unknown += 1;
+    if (node.id_kind === "2.8" && nodeRenumbered(node)) stats.renumbered += 1;
+    if (node.key_shared) {
+      stats.shared += 1;
+      stats.sharedKeys.add(node.public_key);
+    }
+  }
+  return stats;
+}
+
+function renderNodeIdStats(nodes) {
+  const box = $("nodes-id-stats");
+  box.innerHTML = "";
+  const week = Date.now() / 1000 - 7 * 86400;
+  const sets = [
+    ["Listed", nodes],
+    ["Heard in the last 7 days", nodes.filter((node) => Number(node.last_heard) >= week)],
+  ];
+  for (const [label, list] of sets) {
+    const stats = nodeIdStats(list);
+    const keyed = stats.modern + stats.legacy;
+    const share = keyed ? Math.round((100 * stats.modern) / keyed) : 0;
+    const line = element("div", "id-stats-line");
+    line.appendChild(element("span", "muted", `${label}: `));
+    line.appendChild(element("span", "id-28", `2.8+ ${fmtNum(stats.modern)}`));
+    line.appendChild(textNode(` · legacy ${fmtNum(stats.legacy)} · no key ${fmtNum(stats.unknown)}`));
+    const bar = element("span", "id-bar");
+    bar.title = `${share}% of the ${fmtNum(keyed)} nodes with a known key use a 2.8+ NodeID`;
+    const fill = element("span", "id-bar-fill");
+    fill.style.width = `${share}%`;
+    bar.appendChild(fill);
+    line.appendChild(bar);
+    line.appendChild(element("span", "", `${share}% of keyed nodes`));
+    if (stats.renumbered) line.appendChild(element("span", "muted", ` · ${fmtNum(stats.renumbered)} renumbered by 2.8`));
+    if (stats.shared) {
+      const bad = element("span", "bad-value", ` · ⚠ ${fmtNum(stats.sharedKeys.size)} shared key${stats.sharedKeys.size === 1 ? "" : "s"} on ${fmtNum(stats.shared)} nodes`);
+      bad.title = "Public keys used by several NodeNums that are not one node's old and 2.8+ numbers: copied keys or cloned configs. Click to list them.";
+      bad.style.cursor = "pointer";
+      bad.addEventListener("click", () => {
+        const details = $("nodes-dupkeys").querySelector("details");
+        if (!details) return;
+        details.open = true;
+        details.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+      line.appendChild(bad);
+    }
+    const flagged = stats.mqttYes + stats.mqttNo;
+    if (flagged) {
+      const mqtt = element("span", "", ` · OK to MQTT ${Math.round((100 * stats.mqttYes) / flagged)}% (${fmtNum(stats.mqttYes)} of ${fmtNum(flagged)} known)`);
+      mqtt.title = `${fmtNum(stats.mqttYes)} nodes allow MQTT uplink, ${fmtNum(stats.mqttNo)} do not, ${fmtNum(stats.total - flagged)} unknown (no decoded packet with the flag).`;
+      line.appendChild(mqtt);
+    }
+    box.appendChild(line);
+  }
+}
+
 function renderNodes() {
   const body = $("nodes-body");
   const active = document.activeElement;
@@ -3731,8 +5148,15 @@ function renderNodes() {
     if (state.nodeVia === "lora" && node.via_mqtt) return false;
     if (state.nodeHardware !== "" && node.hardware !== state.nodeHardware) return false;
     if (state.nodeChannel !== "" && channelKey(node.channel, node.channel_name) !== state.nodeChannel) return false;
+    if (!nodeAgeMatches(node.last_heard, state.nodeAge)) return false;
     return true;
   });
+  // The stats follow every filter but the NodeID and OK to MQTT ones, so they show what those would pick.
+  renderNodeIdStats(nodes);
+  renderDuplicateKeys(state.nodes);
+  if (state.nodeIdKind !== "" || state.nodeOkMqtt !== "") {
+    nodes.splice(0, nodes.length, ...nodes.filter((node) => nodeIdKindMatches(node, state.nodeIdKind) && nodeOkMqttMatches(node, state.nodeOkMqtt)));
+  }
 
   nodes.sort((left, right) => {
     const result = compareSortValues(
@@ -3747,7 +5171,7 @@ function renderNodes() {
   $("nodes-count").textContent = `${nodes.length} / ${state.nodes.length} nodes`;
   updateNodeSortHeaders();
   // New filters start from the first page again.
-  const showKey = `mt|${search}|${state.nodeRole}|${state.nodeVia}|${state.nodeHardware}|${state.nodeChannel}`;
+  const showKey = `mt|${search}|${state.nodeRole}|${state.nodeVia}|${state.nodeHardware}|${state.nodeChannel}|${state.nodeIdKind}|${state.nodeOkMqtt}|${state.nodeAge}`;
   if (state.nodeShowKey !== showKey) {
     state.nodeShowKey = showKey;
     state.nodeShow = LIST_PAGE;
@@ -3755,7 +5179,7 @@ function renderNodes() {
   if (!nodes.length) {
     const row = document.createElement("tr");
     const cell = element("td", "muted", state.nodes.length ? "No matching nodes." : "No nodes heard yet.");
-    cell.colSpan = 12;
+    cell.colSpan = 14;
     row.appendChild(cell);
     body.appendChild(row);
     return;
@@ -3779,6 +5203,8 @@ function renderNodes() {
     });
     row.appendChild(element("td", "", nodeLabel(node)));
     row.appendChild(element("td", "mono", node.node_id || shortId(node.num)));
+    row.appendChild(nodeIdKindElement("td", node));
+    row.appendChild(nodeOkMqttElement("td", node));
     row.appendChild(timeElement("td", "", node.last_heard));
     row.appendChild(element("td", "num", fmtSnr(node.snr)));
     const hops = hopsInfo(node.hop_start, node.hop_limit);
@@ -3798,7 +5224,7 @@ function renderNodes() {
     rows.appendChild(row);
   }
   if (nodes.length > state.nodeShow) {
-    rows.appendChild(listMoreRow(state.nodeShow, nodes.length, 12, "nodes", () => {
+    rows.appendChild(listMoreRow(state.nodeShow, nodes.length, 14, "nodes", () => {
       state.nodeShow += LIST_PAGE;
       renderNodes();
     }, () => {
@@ -3811,7 +5237,10 @@ function renderNodes() {
 }
 
 const NODE_MT_FILTER_IDS = [
-  "node-search",
+  "node-idkind-filter",
+  "node-okmqtt-filter",
+  "nodes-id-stats",
+  "nodes-dupkeys",
   "node-role-filter",
   "node-via-filter",
   "node-hardware-filter",
@@ -3822,6 +5251,8 @@ async function loadNodes(run) {
   const family = state.nodeFamily;
   const isMeshtastic = family === "mt";
   for (const id of NODE_MT_FILTER_IDS) $(id).hidden = !isMeshtastic;
+  for (const id of NODE_JRAW_FILTER_IDS) $(id).hidden = isMeshtastic;
+  for (const id of NODE_MC_FILTER_IDS) $(id).hidden = family !== "mc";
   $("nodes-mt-table").hidden = !isMeshtastic;
   $("nodes-jraw-table").hidden = isMeshtastic;
 
@@ -3830,6 +5261,7 @@ async function loadNodes(run) {
     const nodes = await fetchJson(run, `/api/jraw-nodes?kind=${kind}&limit=2000`);
     renderIfChanged("nodes", nodes, family, () => {
       state.jrawNodes = nodes;
+      populateJrawNodeFilters();
       renderJrawNodes();
     });
     return;
@@ -3844,8 +5276,101 @@ async function loadNodes(run) {
   });
 }
 
+/** Short signed duration: "+90 s", "−3 d", "+1.2 y" (no break before the unit). */
+function fmtOffset(seconds) {
+  const value = Number(seconds);
+  const sign = value < 0 ? "−" : "+";
+  const size = Math.abs(value);
+  if (size < 120) return `${sign}${Math.round(size)}\u00a0s`;
+  if (size < 7200) return `${sign}${Math.round(size / 60)}\u00a0min`;
+  if (size < 2 * 86400) return `${sign}${Math.round(size / 3600)}\u00a0h`;
+  if (size < 365 * 86400) return `${sign}${Math.round(size / 86400)}\u00a0d`;
+  return `${sign}${(size / (365.25 * 86400)).toFixed(1)}\u00a0y`;
+}
+
+/** The Clock cell of a MeshCore node: red past a day, amber past 5 min. */
+function advertClockCell(advert) {
+  const cell = element("td", "");
+  if (!advert || advert.clock_offset == null) {
+    cell.appendChild(element("span", "muted", "—"));
+    return cell;
+  }
+  const offset = Number(advert.clock_offset);
+  const size = Math.abs(offset);
+  const value = element("span", size > 86400 ? "bad-value" : size > 300 ? "warn-value" : "", fmtOffset(offset));
+  cell.appendChild(value);
+  const lines = [
+    `Its newest advert was signed at ${new Date(advert.sent_at * 1000).toLocaleString()} by the node's clock and first heard at ${new Date(advert.heard_at * 1000).toLocaleString()}.`,
+    offset < 0 ? "Its clock is behind." : "Its clock is ahead.",
+  ];
+  if (advert.clock_backsteps > 0) {
+    cell.appendChild(element("span", "warn-value", ` ↶${fmtNum(advert.clock_backsteps)}`));
+    lines.push(`${fmtNum(advert.clock_backsteps)} new advert${advert.clock_backsteps === 1 ? " was" : "s were"} signed earlier than the one before: its clock went back (a reset or a lost RTC).`);
+  }
+  cell.title = lines.join(" ");
+  return cell;
+}
+
+/** The Adverts cell: how many distinct adverts, how often, stale copies. */
+function advertCountCell(advert) {
+  const cell = element("td", "");
+  if (!advert || !advert.count) {
+    cell.appendChild(element("span", "muted", "—"));
+    return cell;
+  }
+  const every = advert.interval != null ? ` · every\u00a0~${fmtOffset(advert.interval).slice(1)}` : "";
+  cell.appendChild(textNode(`${fmtNum(advert.count)}${every}`));
+  const lines = [`${fmtNum(advert.count)} distinct advert${advert.count === 1 ? "" : "s"} with a valid signature (copies of one advert count once).`];
+  if (advert.interval != null) lines.push(`On average one every ${fmtDuration(advert.interval)}.`);
+  if (advert.stale > 0) {
+    cell.appendChild(element("span", "warn-value", ` · ${fmtNum(advert.stale)} stale`));
+    lines.push(`${fmtNum(advert.stale)} late cop${advert.stale === 1 ? "y" : "ies"} of an older advert arrived after a newer one (an old advert re-flooded); they changed nothing.`);
+  }
+  cell.title = lines.join(" ");
+  return cell;
+}
+
+function hex16(value) {
+  return `0x${Number(value).toString(16).toUpperCase().padStart(4, "0")}`;
+}
+
+/**
+ * What a MeshCore advert's reserved FEAT2 field says. ZephCore ('Z'),
+ * OxiMesh ('O') and Nexus ('J') put a firmware tag there; the server decodes
+ * it into `firmware` and `feat2_decoded`. Any other value is shown as sent,
+ * muted. Returns null when the advert had no FEAT2 at all (stock MeshCore).
+ */
+function meshCoreFirmwareElement(tag, firmware, feat2, decoded) {
+  if (feat2 == null) return null;
+  if (firmware) {
+    const item = element(tag, "fw-tag", firmware);
+    item.title = `The node's adverts carry a firmware tag in FEAT2: ${hex16(feat2)}${decoded ? `, ${decoded}` : ""}. `
+      + "The tag has no room for the major version, and its last part stops at 7, so a version ending in + means 7 or later. "
+      + "Stock MeshCore leaves this field out.";
+    return item;
+  }
+  const item = element(tag, "muted", `FEAT2 ${hex16(feat2)}`);
+  item.title = "The advert's reserved FEAT2 field holds a value that is not ZephCore's tag, so the firmware is unknown.";
+  return item;
+}
+
+/** A FEAT1/FEAT2 cell: the value as sent, and below it how it decodes. */
+function meshCoreFeatureCell(value, decoded, unknown = "not a known firmware tag") {
+  const cell = element("td", "");
+  if (value == null) {
+    cell.appendChild(element("span", "muted", "—"));
+    return cell;
+  }
+  cell.appendChild(element("span", "mono", hex16(value)));
+  const note = decoded || unknown;
+  cell.appendChild(element("div", decoded ? "feat-decoded" : "feat-decoded muted", note));
+  cell.title = `Sent as bytes ${hex16(value & 0xff).slice(4)} ${hex16(value >> 8).slice(4)} (little-endian). ${note}`;
+  return cell;
+}
+
 function jrawNodeTypeLabel(node) {
   if (node.kind === 1) return meshCoreNodeTypeLabel(node.node_type);
+  if (node.app) return node.app;
   return node.node_type == null ? node.kind_name : `${node.kind_name} type ${node.node_type}`;
 }
 
@@ -3855,6 +5380,14 @@ function jrawSortValue(node, key) {
     case "name": return node.name ? node.name.toLowerCase() : null;
     case "hash": return node.node_hash;
     case "type": return node.kind === 1 && node.node_type == null ? null : jrawNodeTypeLabel(node).toLowerCase();
+    case "feat1": return node.advert_feat1 == null ? null : Number(node.advert_feat1);
+    case "feat2": return node.advert_feat2 == null ? null : Number(node.advert_feat2);
+    case "firmware": return node.firmware ? node.firmware.toLowerCase() : null;
+    case "clock": return node.advert?.clock_offset == null ? null : Math.abs(Number(node.advert.clock_offset));
+    case "adverts": return node.advert?.count ? Number(node.advert.count) : null;
+    case "hops": return node.advert?.min_hops ?? null;
+    case "hashsize": return node.advert?.hash_size ?? null;
+    case "region": return node.advert?.region || (node.advert?.region_code != null ? `#${node.advert.region_code}` : null);
     case "sf": return node.sf_tier == null ? null : (Number(node.sf_tier) & 0x0f) * 16 + (Number(node.sf_tier) >> 4);
     case "gateway": return (node.gateway_name || node.gateway_id || "").toLowerCase();
     case "frames": return Number(node.frames);
@@ -3874,9 +5407,119 @@ function updateJrawSortHeaders() {
   }
 }
 
+/** Whether a node last heard at `lastHeard` (unix seconds) passes the Last heard filter. */
+function nodeAgeMatches(lastHeard, wanted) {
+  if (wanted === "") return true;
+  const limit = Number(wanted);
+  // A node never heard counts as silent forever.
+  const age = lastHeard == null ? Infinity : Date.now() / 1000 - Number(lastHeard);
+  return limit > 0 ? age <= limit : age >= -limit;
+}
+
+const NODE_JRAW_FILTER_IDS = ["node-jtype-filter", "node-jgateway-filter", "node-jflag-filter"];
+const NODE_MC_FILTER_IDS = ["node-mcfw-filter", "node-mcregion-filter", "node-mchash-filter"];
+
+/** MeshCore node types are 1–4; anything else is flagged red in the table. */
+function jrawTypeKey(node) {
+  if (node.kind === 1) {
+    if (node.node_type == null) return "hash";
+    return Number(node.node_type) >= 1 && Number(node.node_type) <= 4 ? String(node.node_type) : "bad";
+  }
+  return jrawNodeTypeLabel(node);
+}
+
+function jrawTypeKeyLabel(key) {
+  if (key === "hash") return "Hash only (no advert)";
+  if (key === "bad") return "Unknown type (not 1–4)";
+  return /^[1-4]$/.test(key) ? meshCoreNodeTypeLabel(Number(key)) : key;
+}
+
+/** The firmware family from the FEAT2 tag ("ZephCore 1.2" → "ZephCore"), or why there is none. */
+function mcFirmwareKey(node) {
+  if (node.advert_feat2 == null) return "none";
+  if (!node.firmware) return "unknown";
+  return String(node.firmware).split(/\s+/)[0];
+}
+
+/** Named regions stand alone; scope codes no configured region matches are one group (each code is one node's). */
+function mcRegionKey(node) {
+  const advert = node.advert;
+  if (advert?.region) return advert.region;
+  if (advert?.region_code != null) return "unmatched";
+  return "none";
+}
+
+/** The Details filter: each option is a test on one node. */
+const JRAW_FLAG_FILTERS = {
+  position: { label: "Has a position", test: (node) => degreesPosition(node.latitude, node.longitude).state === "ok" },
+  noposition: { label: "No position", test: (node) => ["none", "nofix"].includes(degreesPosition(node.latitude, node.longitude).state) },
+  badposition: { label: "Invalid position", test: (node) => degreesPosition(node.latitude, node.longitude).state === "invalid" },
+  invalid: { label: "Invalid signatures", test: (node) => node.bad_announces > 0 },
+  direct: { label: "Heard directly (0 hops)", mc: true, test: (node) => node.advert?.min_hops === 0 },
+  clock: { label: "Clock off by more than a day", mc: true, test: (node) => node.advert?.clock_offset != null && Math.abs(Number(node.advert.clock_offset)) > 86400 },
+  backsteps: { label: "Clock went back", mc: true, test: (node) => node.advert?.clock_backsteps > 0 },
+  moved: { label: "Moved", mc: true, test: (node) => node.advert?.position_changes > 0 },
+  stale: { label: "Stale advert copies", mc: true, test: (node) => node.advert?.stale > 0 },
+  namecut: { label: "Name cut to 32 bytes", mc: true, test: (node) => Boolean(node.advert?.name_cut && node.name) },
+};
+
+function jrawNodeMatches(node, search) {
+  if (search) {
+    const haystack = `${node.name || ""} ${node.node_hash} ${node.public_key || ""} ${node.gateway_name || ""} ${node.gateway_id || ""} ${node.firmware || ""} ${node.app || ""} ${node.aspect || ""}`.toLowerCase();
+    if (!haystack.includes(search)) return false;
+  }
+  if (!nodeAgeMatches(node.last_heard, state.nodeAge)) return false;
+  if (state.nodeJType !== "" && jrawTypeKey(node) !== state.nodeJType) return false;
+  if (state.nodeJGateway !== "" && (node.gateway_id || "") !== state.nodeJGateway) return false;
+  if (node.kind === 1) {
+    if (state.nodeMcFirmware !== "" && mcFirmwareKey(node) !== state.nodeMcFirmware) return false;
+    if (state.nodeMcRegion !== "" && mcRegionKey(node) !== state.nodeMcRegion) return false;
+    if (state.nodeMcHash !== "" && String(node.advert?.hash_size ?? "none") !== state.nodeMcHash) return false;
+  }
+  const flag = JRAW_FLAG_FILTERS[state.nodeJFlag];
+  return !flag || flag.test(node);
+}
+
+/** Fill the MeshCore/Reticulum selects from the nodes in the list, with counts. */
+function populateJrawNodeFilters() {
+  const nodes = state.jrawNodes;
+  const meshCore = state.nodeFamily === "mc";
+  const counted = (keyOf, labelOf, order = (a, b) => labelOf(a).localeCompare(labelOf(b), undefined, { numeric: true })) => {
+    const counts = new Map();
+    for (const node of nodes) {
+      const key = keyOf(node);
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return [...counts.keys()].sort(order).map((key) => ({ value: key, label: `${labelOf(key)} (${fmtNum(counts.get(key))})` }));
+  };
+  const typeRank = (key) => (key === "hash" ? 8 : key === "bad" ? 9 : 0);
+  syncSelect($("node-jtype-filter"), "All types", counted(jrawTypeKey, jrawTypeKeyLabel,
+    (a, b) => typeRank(a) - typeRank(b) || jrawTypeKeyLabel(a).localeCompare(jrawTypeKeyLabel(b))), state.nodeJType);
+  const gatewayNames = new Map(nodes.map((node) => [node.gateway_id || "", node.gateway_name || node.gateway_id || "—"]));
+  syncSelect($("node-jgateway-filter"), "All gateways", counted((node) => node.gateway_id || "", (key) => gatewayNames.get(key)), state.nodeJGateway);
+  const fwLabel = (key) => (key === "none" ? "No firmware tag" : key === "unknown" ? "Unknown FEAT2" : key);
+  const lastRank = (key) => (key === "none" ? 2 : key === "unknown" || key === "unmatched" ? 1 : 0);
+  const byRank = (labelOf) => (a, b) => lastRank(a) - lastRank(b) || labelOf(a).localeCompare(labelOf(b), undefined, { numeric: true });
+  syncSelect($("node-mcfw-filter"), "All firmware", meshCore ? counted(mcFirmwareKey, fwLabel, byRank(fwLabel)) : [], state.nodeMcFirmware);
+  const regionLabel = (key) => (key === "none" ? "No region scope" : key === "unmatched" ? "Scoped, region not configured" : key);
+  syncSelect($("node-mcregion-filter"), "All regions", meshCore ? counted(mcRegionKey, regionLabel, byRank(regionLabel)) : [], state.nodeMcRegion);
+  const hashLabel = (key) => (key === "none" ? "Hash size unknown" : `${key}-byte path hash`);
+  syncSelect($("node-mchash-filter"), "Any hash size", meshCore ? counted((node) => String(node.advert?.hash_size ?? "none"), hashLabel, byRank(hashLabel)) : [], state.nodeMcHash);
+  const flags = Object.entries(JRAW_FLAG_FILTERS)
+    .filter(([, flag]) => meshCore || !flag.mc)
+    .map(([value, flag]) => ({ value, label: `${flag.label} (${fmtNum(nodes.filter(flag.test).length)})` }));
+  syncSelect($("node-jflag-filter"), "Any details", flags, state.nodeJFlag);
+}
+
+function renderActiveNodes() {
+  if (state.nodeFamily === "mt") renderNodes();
+  else renderJrawNodes();
+}
+
 function renderJrawNodes() {
   const direction = state.jrawSortDir === "asc" ? 1 : -1;
-  const nodes = state.jrawNodes.slice().sort((left, right) => {
+  const search = state.nodeSearch.trim().toLowerCase();
+  const nodes = state.jrawNodes.filter((node) => jrawNodeMatches(node, search)).sort((left, right) => {
     const a = jrawSortValue(left, state.jrawSort);
     const b = jrawSortValue(right, state.jrawSort);
     if (a == null || b == null) return a == null && b == null ? 0 : a == null ? 1 : -1;
@@ -3885,16 +5528,20 @@ function renderJrawNodes() {
   updateJrawSortHeaders();
   const body = $("nodes-jraw-body");
   body.innerHTML = "";
-  $("nodes-count").textContent = `${nodes.length} nodes`;
-  const showKey = `jraw|${state.nodeFamily}`;
+  // FEAT1, FEAT2 and Firmware only exist for MeshCore adverts.
+  const meshCore = state.nodeFamily === "mc";
+  $("nodes-jraw-table").classList.toggle("no-mc", !meshCore);
+  const columns = meshCore ? 18 : 10;
+  $("nodes-count").textContent = `${nodes.length} / ${state.jrawNodes.length} nodes`;
+  const showKey = `jraw|${state.nodeFamily}|${search}|${state.nodeAge}|${state.nodeJType}|${state.nodeJGateway}|${state.nodeMcFirmware}|${state.nodeMcRegion}|${state.nodeMcHash}|${state.nodeJFlag}`;
   if (state.nodeShowKey !== showKey) {
     state.nodeShowKey = showKey;
     state.nodeShow = LIST_PAGE;
   }
   if (!nodes.length) {
     const row = document.createElement("tr");
-    const cell = element("td", "muted", "No nodes heard yet.");
-    cell.colSpan = 10;
+    const cell = element("td", "muted", state.jrawNodes.length ? "No matching nodes." : "No nodes heard yet.");
+    cell.colSpan = columns;
     row.appendChild(cell);
     body.appendChild(row);
     return;
@@ -3905,11 +5552,50 @@ function renderJrawNodes() {
     const row = document.createElement("tr");
     // Advertised MeshCore nodes are keyed by their full public key.
     const shortHash = node.node_hash.length > 16 ? `${node.node_hash.slice(0, 8)}…` : node.node_hash;
-    row.appendChild(element("td", "", node.name || shortHash));
+    const nameCell = element("td", "", node.name || shortHash);
+    const advert = node.advert;
+    if (advert?.name_cut && node.name) {
+      const cut = element("span", "muted", " ✂");
+      cut.title = "Its newest advert used all 32 bytes MeshCore allows, so the sender cut a longer name to fit.";
+      nameCell.appendChild(cut);
+    }
+    if (node.bad_announces > 0) {
+      const word = node.kind === 1 ? "advert" : "announce";
+      const bad = element("span", "bad-value", ` ⚠ ${fmtNum(node.bad_announces)} invalid ${word}${node.bad_announces === 1 ? "" : "s"}`);
+      bad.title = node.kind === 1
+        ? "Adverts under this key whose signature does not check out: forged, or damaged on the way. MeshCore drops them, so they did not change anything shown here."
+        : "Announces for this destination whose signature or destination hash does not check out. RNS rejects them, so they did not change the name or key shown here.";
+      nameCell.appendChild(bad);
+    }
+    row.appendChild(nameCell);
     const hash = element("td", "mono", shortHash);
     hash.title = node.node_hash;
     row.appendChild(hash);
-    row.appendChild(element("td", "", jrawNodeTypeLabel(node)));
+    const typeCell = element("td", "", jrawNodeTypeLabel(node));
+    if (node.aspect) typeCell.title = node.aspect;
+    if (node.kind === 1 && node.node_type != null && !(node.node_type >= 1 && node.node_type <= 4)) {
+      typeCell.className = "bad-value";
+      typeCell.title = `Node type ${node.node_type} is not one MeshCore defines (1 companion, 2 repeater, 3 room server, 4 sensor).`;
+    }
+    row.appendChild(typeCell);
+    if (meshCore) {
+      row.appendChild(meshCoreFeatureCell(node.advert_feat1, null, "no known firmware uses FEAT1"));
+      row.appendChild(meshCoreFeatureCell(node.advert_feat2, node.feat2_decoded));
+      const firmwareCell = element("td", "");
+      const firmware = meshCoreFirmwareElement("span", node.firmware, node.advert_feat2, node.feat2_decoded);
+      firmwareCell.appendChild(firmware || element("span", "muted", "—"));
+      row.appendChild(firmwareCell);
+      row.appendChild(advertClockCell(advert));
+      row.appendChild(advertCountCell(advert));
+      const hops = element("td", "num", advert?.min_hops == null ? "—" : String(advert.min_hops));
+      if (advert?.min_hops === 0) hops.title = "A gateway hears this node directly.";
+      row.appendChild(hops);
+      row.appendChild(element("td", advert?.hash_size == null ? "muted" : "", advert?.hash_size == null ? "—" : `${advert.hash_size} B`));
+      const region = advert?.region || (advert?.region_code != null ? `0x${Number(advert.region_code).toString(16).padStart(4, "0")}` : null);
+      const regionCell = element("td", region ? (advert.region ? "" : "mono") : "muted", region || "—");
+      if (region && !advert.region) regionCell.title = "Region-scoped, but none of the configured regions matches this scope code (or the advert has expired).";
+      row.appendChild(regionCell);
+    }
     row.appendChild(node.kind === 1 ? nodeSfElement("td", node.sf_tier) : element("td", "muted", "—"));
     row.appendChild(element("td", "", node.gateway_name || node.gateway_id));
     row.appendChild(element("td", "num", fmtNum(node.frames)));
@@ -3917,12 +5603,17 @@ function renderJrawNodes() {
     row.appendChild(timeElement("td", "", node.last_heard));
     const position = element("td", "");
     position.appendChild(degreesPositionContent(node.latitude, node.longitude));
+    if (advert?.position_changes > 0) {
+      const moved = element("span", "muted", ` · moved ${fmtNum(advert.position_changes)}×`);
+      moved.title = `${fmtNum(advert.position_changes)} of its adverts gave a different position from the one before: a mobile node, or one whose position was changed.`;
+      position.appendChild(moved);
+    }
     row.appendChild(position);
     row.appendChild(element("td", "mono", node.public_key ? `${node.public_key.slice(0, 16)}…` : "—"));
     rows.appendChild(row);
   }
   if (nodes.length > state.nodeShow) {
-    rows.appendChild(listMoreRow(state.nodeShow, nodes.length, 10, "nodes", () => {
+    rows.appendChild(listMoreRow(state.nodeShow, nodes.length, columns, "nodes", () => {
       state.nodeShow += LIST_PAGE;
       renderJrawNodes();
     }, () => {
@@ -3967,18 +5658,19 @@ function loadLeaflet() {
  * advertised type; the two palettes do not share a color.
  */
 const MT_ROLE_GROUPS = [
-  { key: "client", label: "Client", roles: [0, 8, 12], color: "#a6e3a1" },
-  { key: "mute", label: "Client mute", roles: [1], color: "#94e2d5" },
-  { key: "router", label: "Router", roles: [2, 3], color: "#f38ba8" },
-  { key: "late", label: "Router late", roles: [11], color: "#f9e2af" },
-  { key: "repeater", label: "Repeater", roles: [4], color: "#f5c2e7" },
-  { key: "tracker", label: "Tracker / sensor / TAK", roles: [5, 6, 7, 9, 10], color: "#89dceb" },
-  { key: "other", label: "Role unknown", roles: [], color: "#9399b2" },
+  { key: "client", label: "Client", roles: [0, 8, 12], color: "var(--green)" },
+  { key: "mute", label: "Client mute", roles: [1], color: "var(--teal)" },
+  { key: "router", label: "Router", roles: [2, 3], color: "var(--red)" },
+  { key: "late", label: "Router late", roles: [11], color: "var(--yellow)" },
+  { key: "repeater", label: "Repeater", roles: [4], color: "var(--pink)" },
+  { key: "tracker", label: "Tracker / sensor / TAK", roles: [5, 6, 7, 9, 10], color: "var(--sky)" },
+  { key: "other", label: "Role unknown", roles: [], color: "var(--overlay2)" },
 ];
 const MC_TYPE_GROUPS = [
-  { key: "repeater", label: "Repeater", color: "#89b4fa" },
-  { key: "room", label: "Room", color: "#cba6f7" },
-  { key: "other", label: "Companion / other", color: "#fab387" },
+  { key: "repeater", label: "Repeater", color: "var(--blue)" },
+  { key: "room", label: "Room", color: "var(--mauve)" },
+  { key: "other", label: "Companion / other", color: "var(--peach)" },
+  { key: "sensor", label: "Sensor", color: "var(--yellow)" },
 ];
 /** Meshtastic roles that forward packets: Router, Router client, Repeater, Router late. */
 const MT_FORWARDING_ROLES = [2, 3, 4, 11];
@@ -3992,6 +5684,7 @@ function mtRoleGroup(role) {
 function mcTypeGroup(type) {
   if (type === 2) return MC_TYPE_GROUPS[0];
   if (type === 3) return MC_TYPE_GROUPS[1];
+  if (type === 4) return MC_TYPE_GROUPS[3];
   return MC_TYPE_GROUPS[2];
 }
 
@@ -3999,8 +5692,19 @@ function mapEntryGroup(entry) {
   return entry.network === "meshtastic" ? mtRoleGroup(entry.role) : mcTypeGroup(entry.type);
 }
 
+/**
+ * A theme colour as a hex value. Palette constants hold `var(--name)` so
+ * SVG and CSS follow the theme by themselves; a canvas (the map) needs
+ * the colour itself.
+ */
+function themeColor(color) {
+  const match = /^var\((--[a-z0-9-]+)\)$/.exec(color);
+  if (!match) return color;
+  return getComputedStyle(document.documentElement).getPropertyValue(match[1]).trim() || color;
+}
+
 function mapEntryColor(entry) {
-  return mapEntryGroup(entry).color;
+  return themeColor(mapEntryGroup(entry).color);
 }
 
 function mapEntryForwards(entry) {
@@ -4190,6 +5894,8 @@ function mapEntries(nodes, meshCoreNodes) {
         entry: {
           key: `mc:${node.node_hash}`, network: "meshcore", name: node.name || `${node.node_hash.slice(0, 8)}…`,
           id: `${node.public_key.slice(0, 8)}…`, type: node.node_type, lastHeard: node.last_heard, sf: node.sf_tier,
+          firmware: node.firmware, feat2: node.advert_feat2, feat2Decoded: node.feat2_decoded,
+          advert: node.advert,
         },
         position: degreesPosition(node.latitude, node.longitude),
       });
@@ -4234,6 +5940,11 @@ function mapPopup(entry) {
   line("id", element("span", "mono", entry.id));
   if (entry.channelLabel) line("channel", entry.channelLabel);
   if (entry.sf != null) line("SF", nodeSfElement("span", entry.sf, entry.sfHeardAt));
+  const firmware = meshCoreFirmwareElement("span", entry.firmware, entry.feat2, entry.feat2Decoded);
+  if (firmware) line("firmware", firmware);
+  if (entry.advert?.clock_offset != null) line("clock", advertClockCell(entry.advert).firstChild);
+  if (entry.advert?.min_hops != null) line("closest", `${entry.advert.min_hops} hop${entry.advert.min_hops === 1 ? "" : "s"}`);
+  if (entry.advert?.position_changes > 0) line("moved", `${fmtNum(entry.advert.position_changes)}×`);
   line("position", entry.text);
   line("last heard", timeElement("span", "", entry.lastHeard));
   if (entry.network === "meshtastic") {
@@ -4430,6 +6141,18 @@ function renderNodeDetail(body, data) {
   facts.appendChild(fact("Via", node.via_mqtt ? "MQTT" : "LoRa"));
   facts.appendChild(fact("Source", node.source || "—"));
   facts.appendChild(fact("Public key", node.public_key ? `${node.public_key.slice(0, 16)}…` : "—"));
+  const idFact = element("div", "fact");
+  idFact.appendChild(document.createTextNode("NodeID kind"));
+  const idValue = nodeIdKindElement("b", node);
+  idFact.title = idValue.title;
+  idFact.appendChild(idValue);
+  facts.appendChild(idFact);
+  const mqttFact = element("div", "fact");
+  mqttFact.appendChild(document.createTextNode("OK to MQTT"));
+  const mqttValue = nodeOkMqttElement("b", node);
+  mqttFact.title = mqttValue.title;
+  mqttFact.appendChild(mqttValue);
+  facts.appendChild(mqttFact);
   const positionFact = element("div", "fact");
   positionFact.appendChild(document.createTextNode("Position"));
   const positionValue = element("b");
@@ -4458,7 +6181,7 @@ function renderNodeDetail(body, data) {
   const headRow = document.createElement("tr");
   for (const [label, className] of [
     ["Packet", ""], ["Port", ""], ["Contents", ""], ["Transport", ""], ["Channel", ""],
-    ["Bytes", "num"], ["Hops", "num"], ["SNR", "num"], ["RSSI", "num"], ["Relay", ""], ["Via", ""], ["Time", ""],
+    ["Bytes", "num"], ["Hops", "num"], ["SNR", "num"], ["RSSI", "num"], ["Relay", ""], ["Via", ""], ["MQTT ok", ""], ["Time", ""],
   ]) {
     headRow.appendChild(element("th", className, label));
   }
@@ -4484,6 +6207,7 @@ function renderNodeDetail(body, data) {
     row.appendChild(element("td", "num", fmtRssi(packet.rx_rssi)));
     row.appendChild(element("td", "mono", relayId(packet.relay_node) || "—"));
     row.appendChild(element("td", "", packet.via_mqtt ? "MQTT" : "LoRa"));
+    row.appendChild(packetOkMqttElement("td", packet));
     row.appendChild(clockElement("td", "clock-time", packet.received_at));
     tbody.appendChild(row);
   }
@@ -4741,7 +6465,13 @@ function renderRaw(frames) {
     add("length", `${frame.frame_len} B`);
     add("route", frame.route_name);
     add("payload", frame.payload_name);
-    add("node", frame.node_name);
+    const forged = frame.advert_signature === false
+      ? "This advert's signature does not check out: forged, or damaged on the way. MeshCore drops it, so the node list ignores it."
+      : null;
+    add("node", frame.node_name, announceProblem(frame.announce) || forged);
+    if (frame.advert_signature != null) add("signature", frame.advert_signature ? "valid" : "INVALID", forged);
+    if (!frame.announce && announceProblem(null, frame)) add("announce", "invalid", announceProblem(null, frame));
+    addAnnounceDetails(add, frame);
     const tracing = Boolean(frame.trace && frame.trace.length);
     if (tracing || (frame.path && frame.path.length)) {
       add(tracing ? "trace route" : "path", meshCorePathElement(frame));
@@ -4751,6 +6481,9 @@ function renderRaw(frames) {
     add("path hash size", frame.path_hash_size == null ? null : `${frame.path_hash_size} B`);
     if (frame.kind === 1) add("last hop", lastHopElement(frame.last_hop));
     add("node type", frame.node_type == null ? null : meshCoreNodeTypeLabel(frame.node_type));
+    if (frame.advert_feat1 != null) add("FEAT1", hex16(frame.advert_feat1));
+    if (frame.advert_feat2 != null) add("FEAT2", `${hex16(frame.advert_feat2)}${frame.feat2_decoded ? ` (${frame.feat2_decoded})` : ""}`);
+    add("firmware", meshCoreFirmwareElement("span", frame.firmware, frame.advert_feat2, frame.feat2_decoded));
     add("text", frame.payload_text);
     add("sender", frame.sender ? hashMatchElement(frame.sender) : frame.sender_hash);
     add("destination", frame.destination ? hashMatchElement(frame.destination) : frame.destination_hash);
@@ -5144,6 +6877,10 @@ async function runRefresh(run, force) {
         await loadMap(run);
       } else if (tab === "aircraft") {
         await loadAircraft(run);
+      } else if (tab === "telemetry") {
+        await loadTelemetry(run);
+      } else if (tab === "nexus") {
+        await loadNexus(run);
       } else if (tab === "packets") {
         await loadPackets(run);
       } else if (tab === "raw") {
@@ -5154,8 +6891,12 @@ async function runRefresh(run, force) {
         await loadTraces(run);
       } else if (tab === "sources") {
         const sources = status.sources || [];
-        state.meshCoreGateways = await fetchJson(run, "/api/meshcore-gateways");
-        renderIfChanged("sources", sources, state.meshCoreGateways.join(","), () => renderSources(sources));
+        const [gateways, telemetry] = await Promise.all([
+          fetchJson(run, "/api/meshcore-gateways"),
+          fetchJson(run, "/api/telemetry/latest?max_age=86400").catch(() => []),
+        ]);
+        state.meshCoreGateways = gateways;
+        renderIfChanged("sources", sources, `${gateways.join(",")}|${JSON.stringify(telemetry)}`, () => renderSources(sources, telemetry));
       }
     }
     if (run.signal.aborted) return;
@@ -5254,6 +6995,7 @@ function bind() {
     ["packet-gateway", "packetGateway"],
     ["packet-source", "packetSource"],
     ["packet-decrypted", "packetDecrypted"],
+    ["packet-okmqtt", "packetOkMqtt"],
   ]) {
     $(id).addEventListener("change", (event) => {
       state[key] = event.target.value;
@@ -5268,6 +7010,33 @@ function bind() {
     state.aircraftSearch = event.target.value;
     refreshActive(true);
   });
+  $("telemetry-search").addEventListener("input", (event) => {
+    state.telemetrySearch = event.target.value;
+    refreshActive(true);
+  });
+  let nexusSearchTimer = 0;
+  $("nexus-search").addEventListener("input", (event) => {
+    state.nexusSearch = event.target.value;
+    clearTimeout(nexusSearchTimer);
+    nexusSearchTimer = setTimeout(() => refreshActive(true), SEARCH_DEBOUNCE_MS);
+  });
+  for (const [id, key] of [["nexus-firmware", "nexusFirmware"], ["nexus-ex-scope", "nexusExScope"], ["nexus-ex-kind", "nexusExKind"]]) {
+    $(id).addEventListener("change", (event) => {
+      state[key] = event.target.value;
+      state.nexusExShow = 40;
+      refreshActive(true);
+    });
+  }
+  for (const button of document.querySelectorAll("#telemetry-scope button")) {
+    button.addEventListener("click", () => {
+      state.telemetryScope = button.dataset.scope;
+      for (const other of document.querySelectorAll("#telemetry-scope button")) {
+        other.classList.toggle("active", other === button);
+        other.setAttribute("aria-pressed", other === button ? "true" : "false");
+      }
+      refreshActive(true);
+    });
+  }
   $("aircraft-frames-all").addEventListener("click", () => {
     state.aircraftIcao = null;
     refreshActive(true);
@@ -5347,14 +7116,33 @@ function bind() {
   updateJrawSortHeaders();
   $("node-family").addEventListener("change", (event) => {
     state.nodeFamily = event.target.value;
+    // Types, gateways and details differ between MeshCore and Reticulum; search and Last heard carry over.
+    for (const key of ["nodeJType", "nodeJGateway", "nodeMcFirmware", "nodeMcRegion", "nodeMcHash", "nodeJFlag"]) state[key] = "";
     refreshActive(true);
   });
   let searchTimer = 0;
   $("node-search").addEventListener("input", (event) => {
     state.nodeSearch = event.target.value;
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(renderNodes, SEARCH_DEBOUNCE_MS);
+    searchTimer = setTimeout(renderActiveNodes, SEARCH_DEBOUNCE_MS);
   });
+  $("node-age-filter").addEventListener("change", (event) => {
+    state.nodeAge = event.target.value;
+    renderActiveNodes();
+  });
+  for (const [id, key] of [
+    ["node-jtype-filter", "nodeJType"],
+    ["node-jgateway-filter", "nodeJGateway"],
+    ["node-mcfw-filter", "nodeMcFirmware"],
+    ["node-mcregion-filter", "nodeMcRegion"],
+    ["node-mchash-filter", "nodeMcHash"],
+    ["node-jflag-filter", "nodeJFlag"],
+  ]) {
+    $(id).addEventListener("change", (event) => {
+      state[key] = event.target.value;
+      renderJrawNodes();
+    });
+  }
   $("node-role-filter").addEventListener("change", (event) => {
     state.nodeRole = event.target.value;
     renderNodes();
@@ -5369,6 +7157,14 @@ function bind() {
   });
   $("node-channel-filter").addEventListener("change", (event) => {
     state.nodeChannel = event.target.value;
+    renderNodes();
+  });
+  $("node-idkind-filter").addEventListener("change", (event) => {
+    state.nodeIdKind = event.target.value;
+    renderNodes();
+  });
+  $("node-okmqtt-filter").addEventListener("change", (event) => {
+    state.nodeOkMqtt = event.target.value;
     renderNodes();
   });
   for (const header of document.querySelectorAll("th[data-sort]")) {
@@ -5408,7 +7204,37 @@ function bind() {
   });
 }
 
+/** Header theme picker; themes.js already applied the saved theme. */
+function bindThemePicker() {
+  const themes = window.muxtasticThemes;
+  const select = $("theme-select");
+  if (!themes || !select) return;
+  const auto = element("option", "", "Auto (system)");
+  auto.value = "auto";
+  select.appendChild(auto);
+  for (const [scheme, label] of [["dark", "Dark"], ["light", "Light"]]) {
+    const group = document.createElement("optgroup");
+    group.label = label;
+    for (const theme of themes.list().filter((item) => item.scheme === scheme)) {
+      const option = element("option", "", theme.name);
+      option.value = theme.id;
+      group.appendChild(option);
+    }
+    select.appendChild(group);
+  }
+  select.value = themes.current();
+  select.addEventListener("change", () => themes.set(select.value));
+  // Colours drawn on a canvas (the map) are fixed when drawn: redraw.
+  window.addEventListener("muxtastic-theme", () => {
+    select.value = themes.current();
+    renderSignatures.clear();
+    renderedFrom.clear();
+    if (!nodePageMatch) refreshActive(true);
+  });
+}
+
 const nodePageMatch = location.pathname.match(/^\/node\/(\d+)\/?$/);
+bindThemePicker();
 if (nodePageMatch) {
   initNodePage(Number(nodePageMatch[1]));
 } else {

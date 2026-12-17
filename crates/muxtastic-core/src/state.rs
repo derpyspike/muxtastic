@@ -85,7 +85,11 @@ impl StateCache {
     }
 
     fn upsert_file(&mut self, file: pb::FileInfo) {
-        if let Some(existing) = self.files.iter_mut().find(|f| f.file_name == file.file_name) {
+        if let Some(existing) = self
+            .files
+            .iter_mut()
+            .find(|f| f.file_name == file.file_name)
+        {
             *existing = file;
         } else if self.files.len() < MAX_FILES {
             self.files.push(file);
@@ -147,6 +151,15 @@ impl StateCache {
                 position.time = pkt.rx_time;
             }
             node.position = Some(position);
+            self.upsert_node(node);
+        } else if let Some(metrics) = crate::packet::device_metrics(pkt) {
+            // The node keeps its own NodeDB entry current from these; the
+            // replay to apps must too, or it serves the metrics of the
+            // config dump taken when the mux connected.
+            let Some(mut node) = self.known_nodes.get(&pkt.from).cloned() else {
+                return;
+            };
+            node.device_metrics = Some(metrics);
             self.upsert_node(node);
         }
     }
@@ -393,11 +406,100 @@ mod tests {
                 .map(|f| (f.file_name.clone(), f.size_bytes))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names(&cache), [("/a".to_string(), 3), ("/b".to_string(), 2)]);
+        assert_eq!(
+            names(&cache),
+            [("/a".to_string(), 3), ("/b".to_string(), 2)]
+        );
 
         // A deleted file disappears with the next dump.
         cache.apply(&my_info);
         cache.apply(&file("/b", 2));
         assert_eq!(names(&cache), [("/b".to_string(), 2)]);
+    }
+
+    fn telemetry_frame(from: u32, variant: pb::telemetry::Variant) -> pb::FromRadio {
+        let payload = pb::Telemetry {
+            variant: Some(variant),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        pb::FromRadio {
+            id: 9,
+            payload_variant: Some(from_radio::PayloadVariant::Packet(pb::MeshPacket {
+                from,
+                to: u32::MAX,
+                payload_variant: Some(pb::mesh_packet::PayloadVariant::Decoded(pb::Data {
+                    portnum: pb::PortNum::TelemetryApp as i32,
+                    payload,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+        }
+    }
+
+    #[test]
+    fn device_telemetry_keeps_the_replayed_node_current() {
+        let mut cache = StateCache::new();
+        let me = 0x1234_5678;
+        cache.apply(&encode(&pb::FromRadio {
+            id: 1,
+            payload_variant: Some(from_radio::PayloadVariant::MyInfo(pb::MyNodeInfo {
+                my_node_num: me,
+                ..Default::default()
+            })),
+        }));
+        let metrics = |uptime| pb::DeviceMetrics {
+            uptime_seconds: Some(uptime),
+            channel_utilization: Some(12.5),
+            ..Default::default()
+        };
+        cache.apply(&encode(&pb::FromRadio {
+            id: 2,
+            payload_variant: Some(from_radio::PayloadVariant::NodeInfo(pb::NodeInfo {
+                num: me,
+                device_metrics: Some(metrics(100)),
+                ..Default::default()
+            })),
+        }));
+
+        cache.apply(&encode(&telemetry_frame(
+            me,
+            pb::telemetry::Variant::DeviceMetrics(metrics(500)),
+        )));
+        let own = cache.node_info.as_ref().unwrap().device_metrics.unwrap();
+        assert_eq!(own.uptime_seconds, Some(500));
+        assert_eq!(
+            cache.known_nodes[&me]
+                .device_metrics
+                .unwrap()
+                .uptime_seconds,
+            Some(500)
+        );
+
+        // Other telemetry leaves the device metrics alone, and a node the
+        // cache never heard of is not invented.
+        cache.apply(&encode(&telemetry_frame(
+            me,
+            pb::telemetry::Variant::LocalStats(pb::LocalStats {
+                uptime_seconds: 900,
+                ..Default::default()
+            }),
+        )));
+        assert_eq!(
+            cache
+                .node_info
+                .as_ref()
+                .unwrap()
+                .device_metrics
+                .unwrap()
+                .uptime_seconds,
+            Some(500)
+        );
+        cache.apply(&encode(&telemetry_frame(
+            0x0bad_cafe,
+            pb::telemetry::Variant::DeviceMetrics(metrics(7)),
+        )));
+        assert!(!cache.known_nodes.contains_key(&0x0bad_cafe));
     }
 }

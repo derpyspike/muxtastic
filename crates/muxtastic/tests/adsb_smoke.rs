@@ -25,13 +25,19 @@ impl Drop for ChildGuard {
 
 fn free_port() -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind an ephemeral port");
-    listener.local_addr().expect("read the local address").port()
+    listener
+        .local_addr()
+        .expect("read the local address")
+        .port()
 }
 
 fn http_get(port: u16, path: &str) -> std::io::Result<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    write!(stream, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )?;
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
     Ok(response
@@ -74,7 +80,9 @@ fn send(socket: &mut TcpStream, frame: &pb::FromRadio) {
 
 /// Answer the daemon's config request, then send ADS-B batches.
 fn fake_node(mut socket: TcpStream) {
-    socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
     let mut decoder = FrameDecoder::new();
     let mut buffer = [0u8; 4096];
     let mut sequence = 0u8;
@@ -92,17 +100,23 @@ fn fake_node(mut socket: TcpStream) {
                 continue;
             };
             if let Some(to_radio::PayloadVariant::WantConfigId(id)) = to_radio.payload_variant {
-                send(&mut socket, &pb::FromRadio {
-                    id: 1,
-                    payload_variant: Some(from_radio::PayloadVariant::MyInfo(pb::MyNodeInfo {
-                        my_node_num: NODE_NUM,
-                        ..Default::default()
-                    })),
-                });
-                send(&mut socket, &pb::FromRadio {
-                    id: 2,
-                    payload_variant: Some(from_radio::PayloadVariant::ConfigCompleteId(id)),
-                });
+                send(
+                    &mut socket,
+                    &pb::FromRadio {
+                        id: 1,
+                        payload_variant: Some(from_radio::PayloadVariant::MyInfo(pb::MyNodeInfo {
+                            my_node_num: NODE_NUM,
+                            ..Default::default()
+                        })),
+                    },
+                );
+                send(
+                    &mut socket,
+                    &pb::FromRadio {
+                        id: 2,
+                        payload_variant: Some(from_radio::PayloadVariant::ConfigCompleteId(id)),
+                    },
+                );
                 synced = true;
             }
         }
@@ -136,7 +150,10 @@ fn adsb_batches_reach_the_api_and_the_avr_feed() {
     let suffix = format!(
         "{}-{}",
         std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
     );
     let directory = std::env::temp_dir();
     let database = directory.join(format!("muxtastic-adsb-{suffix}.db"));
@@ -190,7 +207,9 @@ file = ""
     let _guard = ChildGuard(child);
 
     physical.set_nonblocking(false).unwrap();
-    let (socket, _) = physical.accept().expect("the daemon connects to the fake node");
+    let (socket, _) = physical
+        .accept()
+        .expect("the daemon connects to the fake node");
     std::thread::spawn(move || fake_node(socket));
 
     // AVR: connect as a client and wait for KLM1023's identification.
@@ -206,11 +225,19 @@ file = ""
     let mut lines = BufReader::new(avr).lines();
     let mut seen = Vec::new();
     while seen.len() < 5 {
-        let line = lines.next().expect("an AVR line").expect("read an AVR line");
+        let line = lines
+            .next()
+            .expect("an AVR line")
+            .expect("read an AVR line");
         seen.push(line);
     }
-    assert!(seen.contains(&"*8D4840D6202CC371C32CE0576098;".to_string()), "{seen:?}");
-    assert!(seen.iter().all(|line| line.starts_with('*') && line.ends_with(';') && line.len() == 30));
+    assert!(
+        seen.contains(&"*8D4840D6202CC371C32CE0576098;".to_string()),
+        "{seen:?}"
+    );
+    assert!(seen
+        .iter()
+        .all(|line| line.starts_with('*') && line.ends_with(';') && line.len() == 30));
 
     // API: the aircraft, decoded.
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -224,7 +251,13 @@ file = ""
         assert!(Instant::now() < deadline, "aircraft did not appear: {body}");
         std::thread::sleep(Duration::from_millis(200));
     };
-    let find = |icao: &str| aircraft.iter().find(|a| a["icao"] == icao).cloned().unwrap();
+    let find = |icao: &str| {
+        aircraft
+            .iter()
+            .find(|a| a["icao"] == icao)
+            .cloned()
+            .unwrap()
+    };
     assert_eq!(find("4840D6")["callsign"], "KLM1023");
     let positioned = find("40621D");
     assert_eq!(positioned["altitude_ft"], 38_000);
@@ -236,22 +269,39 @@ file = ""
     // The bad frame is stored and flagged, not dropped.
     let frames: Value =
         serde_json::from_str(&http_get(web_port, "/api/adsb/frames?limit=50").unwrap()).unwrap();
-    assert!(frames.as_array().unwrap().iter().any(|f| f["status"] == "crc"));
+    assert!(frames
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["status"] == "crc"));
     assert_eq!(
         http_get(web_port, "/api/adsb/frames?icao=XYZ").unwrap(),
         "icao must be a 24-bit hex address"
     );
 
     // Not counted as Meshtastic packets any more.
-    let stats: Value =
-        serde_json::from_str(&http_get(web_port, "/api/stats").unwrap()).unwrap();
-    assert_eq!(stats["stats"]["totals"]["packets"], 0, "{}", stats["stats"]["totals"]);
+    let stats: Value = serde_json::from_str(&http_get(web_port, "/api/stats").unwrap()).unwrap();
+    assert_eq!(
+        stats["stats"]["totals"]["packets"], 0,
+        "{}",
+        stats["stats"]["totals"]
+    );
 
     // The Mesh Stats chart for ADS-B.
-    let chart: Value =
-        serde_json::from_str(&http_get(web_port, "/api/hourly-breakdown?kind=4&range=3600&buckets=12").unwrap())
-            .unwrap();
-    let total: i64 = chart["totals"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).sum();
+    let chart: Value = serde_json::from_str(
+        &http_get(
+            web_port,
+            "/api/hourly-breakdown?kind=4&range=3600&buckets=12",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let total: i64 = chart["totals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .sum();
     assert!(total >= 5, "{chart}");
 
     let _ = std::fs::remove_file(&config);

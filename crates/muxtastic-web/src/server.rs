@@ -20,9 +20,11 @@ use tracing::{info, warn};
 use crate::swr::{Lookup, SwrCache};
 
 use crate::db::{
-    Database, DirectNode, JrawNode, JrawStats, MeshCoreRelayStats, MeshCoreTraceEntry, Message,
-    MqttGateway, Node, NodeName, PacketFilter, PacketFilterOptions, PacketListEntry, PacketRow,
-    RawFilter, RawFilterOptions, RawFrame, BreakdownWindow, BREAKDOWN_BUCKETS, BREAKDOWN_RANGE_SECS, HourlyBreakdown, MatrixNetworks, Reception, ReceptionMatrix, RelaySample, RelayStats, Stats, Traceroute,
+    BreakdownWindow, Database, DirectNode, HourlyBreakdown, JrawNode, JrawStats, MatrixNetworks,
+    MeshCoreRelayStats, MeshCoreTraceEntry, Message, MqttGateway, Node, NodeName, PacketFilter,
+    PacketFilterOptions, PacketListEntry, PacketRow, RawFilter, RawFilterOptions, RawFrame,
+    Reception, ReceptionMatrix, RelaySample, RelayStats, Stats, Traceroute, BREAKDOWN_BUCKETS,
+    BREAKDOWN_RANGE_SECS,
 };
 
 /// One physical node in the multi-node status payload.
@@ -148,8 +150,7 @@ where
                 let cache = state.cache.clone();
                 let db = state.db.clone();
                 tokio::spawn(async move {
-                    if let Err((_, error)) =
-                        compute_and_cache(cache.clone(), db, &key, work).await
+                    if let Err((_, error)) = compute_and_cache(cache.clone(), db, &key, work).await
                     {
                         warn!(%key, %error, "background refresh failed");
                         cache.refresh_failed(&key);
@@ -214,9 +215,17 @@ pub async fn serve(
 
     let ui = Arc::new(UiConfig::new(&config, &db));
     let cache = Arc::new(SwrCache::new());
-    axum::serve(listener, router(WebState { db, status, ui, cache }))
-        .with_graceful_shutdown(wait_for_shutdown(shutdown))
-        .await?;
+    axum::serve(
+        listener,
+        router(WebState {
+            db,
+            status,
+            ui,
+            cache,
+        }),
+    )
+    .with_graceful_shutdown(wait_for_shutdown(shutdown))
+    .await?;
     info!("web UI stopped");
     Ok(())
 }
@@ -226,6 +235,7 @@ fn router(state: WebState) -> Router {
         .route("/", get(index))
         .route("/static/style.css", get(style))
         .route("/static/app.js", get(script))
+        .route("/static/themes.js", get(themes_script))
         .route("/static/leaflet.js", get(leaflet_script))
         .route("/static/leaflet.css", get(leaflet_style))
         .route("/api/config", get(api_config))
@@ -258,6 +268,10 @@ fn router(state: WebState) -> Router {
         .route("/api/adsb/aircraft", get(api_adsb_aircraft))
         .route("/api/adsb/frames", get(api_adsb_frames))
         .route("/api/adsb/stats", get(api_adsb_stats))
+        .route("/api/telemetry/latest", get(api_telemetry_latest))
+        .route("/api/telemetry/series", get(api_telemetry_series))
+        .route("/api/nexus/overview", get(api_nexus_overview))
+        .route("/api/nexus/series", get(api_nexus_series))
         .layer(axum::middleware::from_fn(json_etag))
         .with_state(state)
 }
@@ -291,6 +305,14 @@ async fn script(headers: HeaderMap) -> Response {
         &headers,
         "application/javascript; charset=utf-8",
         include_str!("static/app.js"),
+    )
+}
+
+async fn themes_script(headers: HeaderMap) -> Response {
+    static_asset(
+        &headers,
+        "application/javascript; charset=utf-8",
+        include_str!("static/themes.js"),
     )
 }
 
@@ -390,7 +412,10 @@ async fn api_hourly_breakdown(
     }
     let tz = query.tz.unwrap_or(0);
     if !(-14 * 60..=14 * 60).contains(&tz) {
-        return Err((StatusCode::BAD_REQUEST, "tz must be -840 to 840 minutes".to_owned()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "tz must be -840 to 840 minutes".to_owned(),
+        ));
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -398,8 +423,14 @@ async fn api_hourly_breakdown(
     // A window may not end in the future: there is nothing there yet.
     let end = query.end.unwrap_or(now).min(now);
     let window = BreakdownWindow::new(range, end, buckets, tz * 60);
-    let key = format!("breakdown:{kind}:{}:{}:{}:{}", window.start, window.step, window.count, window.offset);
-    let breakdown = cached(&state, key, BREAKDOWN_FRESH, move |db| db.query_breakdown(kind, window)).await?;
+    let key = format!(
+        "breakdown:{kind}:{}:{}:{}:{}",
+        window.start, window.step, window.count, window.offset
+    );
+    let breakdown = cached(&state, key, BREAKDOWN_FRESH, move |db| {
+        db.query_breakdown(kind, window)
+    })
+    .await?;
     Ok(Json(breakdown))
 }
 
@@ -414,7 +445,13 @@ async fn api_jraw_stats(
             "kind must be 1 (MeshCore) or 2 (Reticulum)".to_owned(),
         ));
     }
-    let stats = cached(&state, format!("jraw-stats:{kind}"), STATS_FRESH, move |db| db.query_jraw_stats(kind)).await?;
+    let stats = cached(
+        &state,
+        format!("jraw-stats:{kind}"),
+        STATS_FRESH,
+        move |db| db.query_jraw_stats(kind),
+    )
+    .await?;
     Ok(Json(stats))
 }
 
@@ -440,7 +477,10 @@ async fn api_stats(
     State(state): State<WebState>,
     Query(query): Query<StatsQuery>,
 ) -> Result<Json<StatsResponse>, ApiError> {
-    let stats = cached(&state, "stats".to_owned(), STATS_FRESH, |db| db.query_stats()).await?;
+    let stats = cached(&state, "stats".to_owned(), STATS_FRESH, |db| {
+        db.query_stats()
+    })
+    .await?;
     Ok(Json(StatsResponse {
         status: query.status.unwrap_or(true).then(|| (state.status)()),
         stats,
@@ -525,7 +565,13 @@ async fn api_raw_filters(
     Query(query): Query<RawFiltersQuery>,
 ) -> Result<Json<RawFilterOptions>, ApiError> {
     let kind = query.kind.unwrap_or(1);
-    let options = cached(&state, format!("raw-filters:{kind}"), FILTERS_FRESH, move |db| db.query_raw_filters(kind)).await?;
+    let options = cached(
+        &state,
+        format!("raw-filters:{kind}"),
+        FILTERS_FRESH,
+        move |db| db.query_raw_filters(kind),
+    )
+    .await?;
     Ok(Json(options))
 }
 
@@ -609,14 +655,20 @@ async fn api_channel_nodes(
     State(state): State<WebState>,
     Query(query): Query<ChannelNodesQuery>,
 ) -> Result<Json<Vec<crate::db::ChannelNodeCount>>, ApiError> {
-    let nodes = blocking(state.db.clone(), move |db| db.query_channel_nodes(&query.key)).await?;
+    let nodes = blocking(state.db.clone(), move |db| {
+        db.query_channel_nodes(&query.key)
+    })
+    .await?;
     Ok(Json(nodes))
 }
 
 async fn api_channels(
     State(state): State<WebState>,
 ) -> Result<Json<Vec<crate::db::ChannelInfo>>, ApiError> {
-    let channels = cached(&state, "channels".to_owned(), CHANNELS_FRESH, |db| db.query_channels()).await?;
+    let channels = cached(&state, "channels".to_owned(), CHANNELS_FRESH, |db| {
+        db.query_channels()
+    })
+    .await?;
     Ok(Json(channels))
 }
 
@@ -668,7 +720,10 @@ async fn api_meshcore_relays(
         ));
     };
     let limit = query.limit.unwrap_or(100);
-    let stats = blocking(state.db.clone(), move |db| db.query_meshcore_relays(gateway, limit)).await?;
+    let stats = blocking(state.db.clone(), move |db| {
+        db.query_meshcore_relays(gateway, limit)
+    })
+    .await?;
     Ok(Json(stats))
 }
 
@@ -701,7 +756,13 @@ async fn api_mqtt_gateways(
     Query(query): Query<MqttGatewaysQuery>,
 ) -> Result<Json<Vec<MqttGateway>>, ApiError> {
     let limit = query.limit.unwrap_or(500);
-    let gateways = cached(&state, format!("mqtt-gateways:{limit}"), FILTERS_FRESH, move |db| db.query_mqtt_gateways(limit)).await?;
+    let gateways = cached(
+        &state,
+        format!("mqtt-gateways:{limit}"),
+        FILTERS_FRESH,
+        move |db| db.query_mqtt_gateways(limit),
+    )
+    .await?;
     Ok(Json(gateways))
 }
 
@@ -712,6 +773,7 @@ struct PacketsQuery {
     channel: Option<String>,
     source: Option<String>,
     decrypted: Option<bool>,
+    ok_to_mqtt: Option<String>,
     limit: Option<usize>,
 }
 
@@ -725,6 +787,7 @@ async fn api_packets(
         channel: query.channel,
         source: query.source,
         decrypted: query.decrypted,
+        ok_to_mqtt: query.ok_to_mqtt.filter(|value| !value.is_empty()),
         limit: query.limit.unwrap_or(500),
     };
     let packets = blocking(state.db.clone(), move |db| db.query_packets(&filter)).await?;
@@ -734,7 +797,10 @@ async fn api_packets(
 async fn api_packet_filters(
     State(state): State<WebState>,
 ) -> Result<Json<PacketFilterOptions>, ApiError> {
-    let filters = cached(&state, "packet-filters".to_owned(), FILTERS_FRESH, |db| db.query_packet_filters()).await?;
+    let filters = cached(&state, "packet-filters".to_owned(), FILTERS_FRESH, |db| {
+        db.query_packet_filters()
+    })
+    .await?;
     Ok(Json(filters))
 }
 
@@ -822,8 +888,10 @@ async fn api_reception_matrix(
 ) -> Result<Json<ReceptionMatrix>, ApiError> {
     let limit = query.limit.unwrap_or(100);
     let networks = MatrixNetworks::parse(query.networks.as_deref().unwrap_or(""));
-    let matrix =
-        blocking(state.db.clone(), move |db| db.query_reception_matrix(networks, limit)).await?;
+    let matrix = blocking(state.db.clone(), move |db| {
+        db.query_reception_matrix(networks, limit)
+    })
+    .await?;
     Ok(Json(matrix))
 }
 
@@ -882,7 +950,12 @@ async fn api_adsb_frames(
     Query(query): Query<AdsbFramesQuery>,
 ) -> Result<Json<Vec<crate::adsb_db::AdsbFrameRow>>, ApiError> {
     let limit = query.limit.unwrap_or(200).min(2_000);
-    let icao = match query.icao.as_deref().map(str::trim).filter(|icao| !icao.is_empty()) {
+    let icao = match query
+        .icao
+        .as_deref()
+        .map(str::trim)
+        .filter(|icao| !icao.is_empty())
+    {
         Some(icao) => Some(
             u32::from_str_radix(icao, 16)
                 .ok()
@@ -891,7 +964,10 @@ async fn api_adsb_frames(
         ),
         None => None,
     };
-    let frames = blocking(state.db.clone(), move |db| db.query_adsb_frames(icao, limit)).await?;
+    let frames = blocking(state.db.clone(), move |db| {
+        db.query_adsb_frames(icao, limit)
+    })
+    .await?;
     Ok(Json(frames))
 }
 
@@ -900,6 +976,92 @@ async fn api_adsb_stats(
 ) -> Result<Json<crate::adsb_db::AdsbStats>, ApiError> {
     let stats = blocking(state.db.clone(), |db| db.query_adsb_stats()).await?;
     Ok(Json(stats))
+}
+
+#[derive(Deserialize)]
+struct TelemetryLatestQuery {
+    /// Seconds back to look for nodes (default 7 days).
+    max_age: Option<i64>,
+}
+
+async fn api_telemetry_latest(
+    State(state): State<WebState>,
+    Query(query): Query<TelemetryLatestQuery>,
+) -> Result<Json<Vec<crate::telemetry_db::TelemetryNode>>, ApiError> {
+    let max_age = query.max_age.unwrap_or(7 * 86_400).clamp(60, 90 * 86_400);
+    let nodes = blocking(state.db.clone(), move |db| {
+        db.query_telemetry_latest(max_age)
+    })
+    .await?;
+    Ok(Json(nodes))
+}
+
+#[derive(Deserialize)]
+struct TelemetrySeriesQuery {
+    /// `!xxxxxxxx` or the node number in decimal.
+    node: String,
+    range: Option<i64>,
+    end: Option<i64>,
+    buckets: Option<usize>,
+    /// Minutes east of UTC.
+    tz: Option<i64>,
+}
+
+async fn api_telemetry_series(
+    State(state): State<WebState>,
+    Query(query): Query<TelemetrySeriesQuery>,
+) -> Result<Json<crate::telemetry_db::TelemetrySeries>, ApiError> {
+    let (node, window) = series_window(&query)?;
+    let series = blocking(state.db.clone(), move |db| {
+        db.query_telemetry_series(node, window)
+    })
+    .await?;
+    Ok(Json(series))
+}
+
+async fn api_nexus_overview(
+    State(state): State<WebState>,
+    Query(query): Query<TelemetryLatestQuery>,
+) -> Result<Json<crate::nexus_db::NexusOverview>, ApiError> {
+    let max_age = query.max_age.unwrap_or(7 * 86_400).clamp(60, 90 * 86_400);
+    let overview = blocking(state.db.clone(), move |db| db.query_nexus_overview(max_age)).await?;
+    Ok(Json(overview))
+}
+
+async fn api_nexus_series(
+    State(state): State<WebState>,
+    Query(query): Query<TelemetrySeriesQuery>,
+) -> Result<Json<crate::telemetry_db::TelemetrySeries>, ApiError> {
+    let (node, window) = series_window(&query)?;
+    let series = blocking(state.db.clone(), move |db| {
+        db.query_nexus_series(node, window)
+    })
+    .await?;
+    Ok(Json(series))
+}
+
+/// The node and time window a series query asks for.
+fn series_window(query: &TelemetrySeriesQuery) -> Result<(u32, BreakdownWindow), ApiError> {
+    let node = parse_node_num(&query.node)
+        .map(|num| num as u32)
+        .ok_or_else(|| bad_request("node must be !xxxxxxxx or a node number"))?;
+    let range = query.range.unwrap_or(86_400);
+    if !BREAKDOWN_RANGE_SECS.contains(&range) {
+        return Err(bad_request("range must be 300 to 7776000 seconds"));
+    }
+    let buckets = query.buckets.unwrap_or(120);
+    if !crate::db::BREAKDOWN_BUCKETS.contains(&buckets) {
+        return Err(bad_request("buckets must be 6 to 400"));
+    }
+    let tz = query.tz.unwrap_or(0);
+    if !(-14 * 60..=14 * 60).contains(&tz) {
+        return Err(bad_request("tz must be -840 to 840 minutes"));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64);
+    let end = query.end.unwrap_or(now).min(now);
+    Ok((node, BreakdownWindow::new(range, end, buckets, tz * 60)))
 }
 
 async fn blocking<T, F>(db: Arc<Database>, work: F) -> Result<T, ApiError>

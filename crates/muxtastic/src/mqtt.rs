@@ -8,8 +8,8 @@ use muxtastic_core::config::{MqttBridgeConfig, SecondaryMqttConfig};
 use muxtastic_core::mqtt::{
     self, broker2_active as compute_broker2_active, client_id, is_lora_transport, is_own_envelope,
     is_valid_downlink_topic, matches_raw_scope, observed_region, raw_topic, resolve_region,
-    standard_mirror_active, standard_topic, NodeMqttSnapshot, RecentIds, RecentPublishes,
-    MAX_PAYLOAD,
+    sender_allows_mqtt, standard_mirror_active, standard_topic, NodeMqttSnapshot, RecentIds,
+    RecentPacketKeys, RecentPublishes, MAX_PAYLOAD,
 };
 use muxtastic_core::raw_tunnel::{feed_topic, RawTunnelFrame, RawTunnelKind};
 use rumqttc::{
@@ -304,6 +304,8 @@ pub struct MqttBridge {
     node_mqtt: StdMutex<Option<NodeMqttSnapshot>>,
     gateway_ids: StdMutex<RecentIds>,
     proxy_ids: StdMutex<RecentIds>,
+    /// Packets the node delivered decoded with OK to MQTT off.
+    not_ok_packets: StdMutex<RecentPacketKeys>,
     recent_publishes: StdMutex<RecentPublishes>,
     /// Messages recently delivered by the broker (topic + payload hash).
     broker_seen: StdMutex<RecentPublishes>,
@@ -314,6 +316,8 @@ pub struct MqttBridge {
     jenrnode_raw_published: AtomicU64,
     adsb_raw_published: AtomicU64,
     dropped_uplink: AtomicU64,
+    /// Packets held back because their sender has OK to MQTT off.
+    dropped_not_ok: AtomicU64,
     dropped_downlink_disabled: AtomicU64,
     loop_guard_drops: AtomicU64,
     echo_suppressed: AtomicU64,
@@ -374,6 +378,7 @@ impl MqttBridge {
             node_mqtt: StdMutex::new(None),
             gateway_ids: StdMutex::new(RecentIds::new(ID_WINDOW_MS, 500)),
             proxy_ids: StdMutex::new(RecentIds::new(ID_WINDOW_MS, 500)),
+            not_ok_packets: StdMutex::new(RecentPacketKeys::new(ID_WINDOW_MS, 2_000)),
             recent_publishes: StdMutex::new(RecentPublishes::new(ECHO_WINDOW_MS, 200)),
             broker_seen: StdMutex::new(RecentPublishes::new(ECHO_WINDOW_MS, BROKER_SEEN_CAPACITY)),
             ok_to_mqtt_missing_logged: AtomicBool::new(false),
@@ -383,6 +388,7 @@ impl MqttBridge {
             jenrnode_raw_published: AtomicU64::new(0),
             adsb_raw_published: AtomicU64::new(0),
             dropped_uplink: AtomicU64::new(0),
+            dropped_not_ok: AtomicU64::new(0),
             dropped_downlink_disabled: AtomicU64::new(0),
             loop_guard_drops: AtomicU64::new(0),
             echo_suppressed: AtomicU64::new(0),
@@ -505,6 +511,54 @@ impl MqttBridge {
             node.as_ref().map(|snapshot| snapshot.address.as_str()),
             &self.config.broker,
         )
+    }
+
+    /// Remember a packet the node delivered decoded with OK to MQTT off, so
+    /// its encrypted proxy copy is held back too.
+    ///
+    /// Synchronous on purpose, like [`Self::note_proxy_envelope`]: the
+    /// firmware hands its app the decoded copy before its MQTT module runs.
+    pub fn note_packet_flag(&self, packet: &pb::MeshPacket) {
+        if self.config.ignore_ok_to_mqtt || packet.id == 0 {
+            return;
+        }
+        if sender_allows_mqtt(packet, self.node_num()) == Some(false) {
+            let now = self.now_ms();
+            self.not_ok_packets
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .note(packet.from, packet.id, now);
+        }
+    }
+
+    /// Whether the sender lets us upload `packet`: its own OK to MQTT bit
+    /// when the packet is decoded, the decoded copy the node delivered when
+    /// it is encrypted, allowed when neither is known. Always true with
+    /// `ignore_ok_to_mqtt`.
+    fn sender_allows(&self, packet: &pb::MeshPacket) -> bool {
+        if self.config.ignore_ok_to_mqtt {
+            return true;
+        }
+        let allowed = match sender_allows_mqtt(packet, self.node_num()) {
+            Some(allowed) => allowed,
+            None => {
+                let now = self.now_ms();
+                !self
+                    .not_ok_packets
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .contains(packet.from, packet.id, now)
+            }
+        };
+        if !allowed {
+            self.dropped_not_ok.fetch_add(1, Ordering::Relaxed);
+            debug!(
+                from = packet.from,
+                id = packet.id,
+                "sender has OK to MQTT off; not publishing"
+            );
+        }
+        allowed
     }
 
     /// Record the packet id carried by a proxy frame from the physical node.
@@ -641,6 +695,11 @@ impl MqttBridge {
             debug!(%topic, "channel uplink flag blocked the proxy publish");
             return false;
         }
+        if let Some(packet) = mqtt::decode_envelope(&payload).and_then(|envelope| envelope.packet) {
+            if !self.sender_allows(&packet) {
+                return false;
+            }
+        }
         self.observe_region(&topic);
         if payload.len() > MAX_PAYLOAD {
             warn!(
@@ -694,6 +753,9 @@ impl MqttBridge {
                 transport = packet.transport_mechanism,
                 "MQTT gateway skipping a non-LoRa packet"
             );
+            return false;
+        }
+        if !self.sender_allows(packet) {
             return false;
         }
 
@@ -765,6 +827,9 @@ impl MqttBridge {
                 transport = packet.transport_mechanism,
                 "standard mirror skipping a non-LoRa packet"
             );
+            return false;
+        }
+        if !self.sender_allows(packet) {
             return false;
         }
 
@@ -951,6 +1016,7 @@ impl MqttBridge {
             jenrnode_raw: self.jenrnode_raw_published.load(Ordering::Relaxed),
             adsb_raw: self.adsb_raw_published.load(Ordering::Relaxed),
             dropped_uplink: self.dropped_uplink.load(Ordering::Relaxed),
+            dropped_not_ok: self.dropped_not_ok.load(Ordering::Relaxed),
             dropped_downlink: self.dropped_downlink_disabled.load(Ordering::Relaxed),
             loop_guard: self.loop_guard_drops.load(Ordering::Relaxed),
             echo: self.echo_suppressed.load(Ordering::Relaxed),
@@ -969,6 +1035,7 @@ struct MqttStats {
     jenrnode_raw: u64,
     adsb_raw: u64,
     dropped_uplink: u64,
+    dropped_not_ok: u64,
     dropped_downlink: u64,
     loop_guard: u64,
     echo: u64,
@@ -991,6 +1058,7 @@ async fn stats_loop(bridge: Arc<MqttBridge>, mut shutdown: watch::Receiver<bool>
                     jenrnode_raw = stats.jenrnode_raw,
                     adsb_raw = stats.adsb_raw,
                     dropped_uplink = stats.dropped_uplink,
+                    dropped_not_ok = stats.dropped_not_ok,
                     dropped_downlink = stats.dropped_downlink,
                     loop_guard = stats.loop_guard,
                     echo = stats.echo,
@@ -1070,6 +1138,222 @@ fn channel_uplink_by_name(channels: &[pb::Channel], name: &str) -> Option<bool> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Just enough of an MQTT 3.1.1 broker to accept the bridge and record
+    /// the topics it publishes.
+    async fn fake_broker() -> (u16, Arc<StdMutex<Vec<(String, Vec<u8>)>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let published = Arc::new(StdMutex::new(Vec::new()));
+        let record = Arc::clone(&published);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let record = Arc::clone(&record);
+                tokio::spawn(async move {
+                    loop {
+                        let mut kind = [0u8; 1];
+                        if socket.read_exact(&mut kind).await.is_err() {
+                            return;
+                        }
+                        let (mut length, mut shift) = (0usize, 0);
+                        loop {
+                            let mut byte = [0u8; 1];
+                            if socket.read_exact(&mut byte).await.is_err() {
+                                return;
+                            }
+                            length |= usize::from(byte[0] & 0x7f) << shift;
+                            shift += 7;
+                            if byte[0] & 0x80 == 0 {
+                                break;
+                            }
+                        }
+                        let mut body = vec![0u8; length];
+                        if socket.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let reply: Vec<u8> = match kind[0] >> 4 {
+                            1 => vec![0x20, 0x02, 0x00, 0x00],
+                            3 => {
+                                let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                                let topic =
+                                    String::from_utf8_lossy(&body[2..2 + topic_len]).into_owned();
+                                let mut start = 2 + topic_len;
+                                let mut ack = Vec::new();
+                                if kind[0] & 0x06 != 0 {
+                                    ack = vec![0x40, 0x02, body[start], body[start + 1]];
+                                    start += 2;
+                                }
+                                record.lock().unwrap().push((topic, body[start..].to_vec()));
+                                ack
+                            }
+                            8 => {
+                                let mut grants = 0u8;
+                                let mut at = 2;
+                                while at + 2 <= body.len() {
+                                    at += 2
+                                        + usize::from(u16::from_be_bytes([body[at], body[at + 1]]))
+                                        + 1;
+                                    grants += 1;
+                                }
+                                let mut ack = vec![0x90, 2 + grants, body[0], body[1]];
+                                ack.extend(std::iter::repeat_n(0u8, usize::from(grants)));
+                                ack
+                            }
+                            12 => vec![0xD0, 0x00],
+                            14 => return,
+                            _ => Vec::new(),
+                        };
+                        if !reply.is_empty() && socket.write_all(&reply).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, published)
+    }
+
+    #[tokio::test]
+    async fn bridge_respects_the_senders_ok_to_mqtt_bit() {
+        use muxtastic_core::config::{Config, RawScope, StandardMirror};
+        const NODE: u32 = 0x0BAD_0001;
+        const OTHER: u32 = 0x0000_0005;
+        let decoded = |from: u32, id: u32, bitfield: Option<u32>| pb::MeshPacket {
+            from,
+            id,
+            to: 0xFFFF_FFFF,
+            transport_mechanism: pb::mesh_packet::TransportMechanism::TransportLora as i32,
+            payload_variant: Some(pb::mesh_packet::PayloadVariant::Decoded(pb::Data {
+                portnum: pb::PortNum::TextMessageApp as i32,
+                payload: b"hi".to_vec(),
+                bitfield,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let encrypted = |from: u32, id: u32| pb::MeshPacket {
+            payload_variant: Some(pb::mesh_packet::PayloadVariant::Encrypted(vec![1, 2, 3])),
+            ..decoded(from, id, None)
+        };
+        let envelope = |packet: pb::MeshPacket| {
+            pb::ServiceEnvelope {
+                packet: Some(packet),
+                channel_id: "LongFast".into(),
+                gateway_id: mqtt::gateway_id(NODE),
+            }
+            .encode_to_vec()
+        };
+
+        for ignore in [false, true] {
+            let (port, published) = fake_broker().await;
+            let mut config = Config::default();
+            let bridge_config = &mut config.mqtt_bridge;
+            bridge_config.enabled = true;
+            bridge_config.broker = "127.0.0.1".into();
+            bridge_config.port = port;
+            bridge_config.tls = false;
+            bridge_config.uplink_enabled = true;
+            bridge_config.ignore_ok_to_mqtt = ignore;
+            bridge_config.raw_uplink = true;
+            bridge_config.raw_scope = RawScope::All;
+            bridge_config.standard_mirror = StandardMirror::On;
+            bridge_config.region = "EU_868".into();
+            let (shutdown, _) = watch::channel(false);
+            let (state, _to_node, _restart) = AppState::new(config, shutdown.clone(), false);
+            {
+                let mut cache = state.cache.write().unwrap();
+                cache.my_node_num = NODE;
+                cache.channels.push(pb::Channel {
+                    index: 0,
+                    role: pb::channel::Role::Primary as i32,
+                    settings: Some(pb::ChannelSettings {
+                        name: "LongFast".into(),
+                        uplink_enabled: true,
+                        ..Default::default()
+                    }),
+                });
+            }
+            let bridge = Arc::new(MqttBridge::new(state));
+            bridge.start();
+            for _ in 0..100 {
+                if bridge.is_connected() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(bridge.is_connected(), "bridge reached the fake broker");
+
+            // Heard on LoRa: not OK, OK, no bitfield, and the node's own.
+            let mut results = Vec::new();
+            for packet in [
+                decoded(OTHER, 1, Some(0b10)),
+                decoded(OTHER, 2, Some(1)),
+                decoded(OTHER, 3, None),
+                decoded(NODE, 4, None),
+            ] {
+                bridge.note_packet_flag(&packet);
+                let raw = bridge.publish_packet(&packet).await;
+                let standard = bridge.publish_standard(&packet).await;
+                results.push((packet.id, raw, standard));
+            }
+            // The node's proxy copies: encrypted (matched by sender and id),
+            // encrypted and never seen decoded, and decoded.
+            let topic = || format!("msh/EU_868/2/e/LongFast/{}", mqtt::gateway_id(NODE));
+            let proxied = [
+                bridge
+                    .publish_proxy(topic(), envelope(encrypted(OTHER, 1)), false)
+                    .await,
+                bridge
+                    .publish_proxy(topic(), envelope(encrypted(OTHER, 9)), false)
+                    .await,
+                bridge
+                    .publish_proxy(topic(), envelope(decoded(OTHER, 10, Some(0))), false)
+                    .await,
+            ];
+
+            let respected = !ignore;
+            assert_eq!(
+                results,
+                [
+                    (1, !respected, !respected),
+                    (2, true, true),
+                    (3, !respected, !respected),
+                    (4, true, true),
+                ],
+                "ignore_ok_to_mqtt = {ignore}"
+            );
+            assert_eq!(
+                proxied,
+                [!respected, true, !respected],
+                "ignore_ok_to_mqtt = {ignore}"
+            );
+
+            // Read back what the broker actually got.
+            let expected = results
+                .iter()
+                .map(|(_, raw, standard)| usize::from(*raw) + usize::from(*standard))
+                .sum::<usize>()
+                + proxied.iter().filter(|sent| **sent).count();
+            let mut got = 0;
+            for _ in 0..100 {
+                got = published.lock().unwrap().len();
+                if got >= expected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                published.lock().unwrap().len(),
+                expected,
+                "broker got {got}"
+            );
+            let held_back = bridge.dropped_not_ok.load(Ordering::Relaxed);
+            assert_eq!(held_back, if respected { 6 } else { 0 });
+            let _ = shutdown.send(true);
+        }
+    }
 
     fn channel(index: i32, role: pb::channel::Role, name: &str, uplink: bool) -> pb::Channel {
         pb::Channel {

@@ -20,10 +20,11 @@ use muxtastic_core::nexus::NexusDiagnostics;
 use muxtastic_core::raw_tunnel::{
     meshcore_payload_name, meshcore_route_name, parse_chunk, parse_meshcore_frame,
     parse_reticulum_frame, reticulum_context_name, reticulum_packet_hash,
-    reticulum_packet_type_name, LastHop, MeshCoreInfo, RawTunnelFrame, RawTunnelKind,
-    ReticulumInfo,
+    reticulum_packet_type_name, FirmwareTag, LastHop, MeshCoreInfo, RawTunnelFrame, RawTunnelKind,
+    ReticulumInfo, MESHCORE_ADVERT_DATA_MAX,
 };
-use muxtastic_core::util::hex;
+use muxtastic_core::reticulum_announce::{destination_label, ReticulumAnnounce};
+use muxtastic_core::util::{hex, meshtastic_key_node_num};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -360,6 +361,42 @@ impl Database {
         Ok(removed)
     }
 
+    /// Newest telemetry of every node heard in the last `max_age` seconds.
+    pub fn query_telemetry_latest(
+        &self,
+        max_age: i64,
+    ) -> Result<Vec<crate::telemetry_db::TelemetryNode>> {
+        let connection = self.reader();
+        crate::telemetry_db::latest(&connection, now_unix() - max_age)
+    }
+
+    /// One node's telemetry in buckets over `window`.
+    pub fn query_telemetry_series(
+        &self,
+        node_num: u32,
+        window: BreakdownWindow,
+    ) -> Result<crate::telemetry_db::TelemetrySeries> {
+        let connection = self.reader();
+        crate::telemetry_db::series(&connection, node_num, window)
+    }
+
+    /// Nexus commands and replies heard in the last `max_age` seconds.
+    pub fn query_nexus_overview(&self, max_age: i64) -> Result<crate::nexus_db::NexusOverview> {
+        let connection = self.reader();
+        let now = now_unix();
+        crate::nexus_db::overview(&connection, now - max_age, now)
+    }
+
+    /// One node's Nexus reply values over `window`.
+    pub fn query_nexus_series(
+        &self,
+        node_num: u32,
+        window: BreakdownWindow,
+    ) -> Result<crate::telemetry_db::TelemetrySeries> {
+        let connection = self.reader();
+        crate::nexus_db::series(&connection, node_num, window)
+    }
+
     /// Mesh-wide statistics. They scan the whole packet history (~0.7 s on a
     /// week); the server caches the answer (see `swr`).
     pub fn query_stats(&self) -> Result<Stats> {
@@ -402,7 +439,8 @@ impl Database {
             return Ok(out);
         }
         let mut out = messages(&connection, channel, limit)?;
-        if network.is_none() && channel.is_none_or(|name| name.starts_with(MESHCORE_CHANNEL_PREFIX)) {
+        if network.is_none() && channel.is_none_or(|name| name.starts_with(MESHCORE_CHANNEL_PREFIX))
+        {
             // (channel, text) -> indexes of the bridged Meshtastic messages.
             let mut bridged: HashMap<(String, String), Vec<usize>> = HashMap::new();
             for (index, message) in out.iter().enumerate() {
@@ -506,7 +544,10 @@ impl Database {
         // that name is already listed; -1 marks them as not Meshtastic.
         for channel in self.meshcore.channels() {
             let name = meshcore_channel_label(&channel.name);
-            if !out.iter().any(|known| known.key == name || known.name == name) {
+            if !out
+                .iter()
+                .any(|known| known.key == name || known.name == name)
+            {
                 out.push(ChannelInfo {
                     channel: -1,
                     name: name.clone(),
@@ -550,7 +591,7 @@ impl Database {
 
     pub fn query_jraw_nodes(&self, kind: Option<i64>, limit: usize) -> Result<Vec<JrawNode>> {
         let connection = self.reader();
-        jraw_nodes(&connection, kind, limit)
+        jraw_nodes(&connection, kind, limit, &self.meshcore)
     }
 
     /// Refresh the query planner's index statistics for tables that changed
@@ -577,6 +618,7 @@ impl Database {
             "packet_receptions",
             "traceroutes",
             "raw_frames",
+            "telemetry",
             "packets",
         ] {
             let sql = format!(
@@ -973,6 +1015,9 @@ CREATE TABLE IF NOT EXISTS node_sf (
     connection
         .execute_batch(crate::adsb_db::SCHEMA)
         .context("failed to initialise the ADS-B tables")?;
+    connection
+        .execute_batch(crate::telemetry_db::SCHEMA)
+        .context("failed to initialise the telemetry table")?;
 
     // Version 1 databases predate the Nexus diagnostics columns.
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -1358,6 +1403,504 @@ PRAGMA user_version = 12;
     if version < 19 {
         migrate_v19(connection)?;
     }
+
+    // Version 20 keeps what Reticulum announces say about their destination
+    // (`jraw_nodes.aspect`) and counts announces RNS would reject, replaying
+    // the stored announces: LXMF names were missed before.
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 20 {
+        migrate_v20(connection)?;
+    }
+
+    // Version 21 keeps the FEAT2 field of each MeshCore node's last advert
+    // (`jraw_nodes.advert_feat2`): ZephCore 1.19.1+ tags its firmware there.
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 21 {
+        ensure_column(connection, "jraw_nodes", "advert_feat2", "INTEGER")?;
+        connection.execute_batch("PRAGMA user_version = 21;")?;
+    }
+
+    // Version 22 also keeps FEAT1 (`jraw_nodes.advert_feat1`).
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 22 {
+        ensure_column(connection, "jraw_nodes", "advert_feat1", "INTEGER")?;
+        connection.execute_batch("PRAGMA user_version = 22;")?;
+    }
+
+    // Version 23 checks advert signatures and keeps what a node's adverts
+    // say over time (clock, interval, closest hops, hash size, region,
+    // stale copies, moves), replaying the stored adverts.
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 23 {
+        migrate_v23(connection)?;
+    }
+
+    // Version 24 keeps the sender's OK to MQTT flag per packet and per node,
+    // replaying the stored Meshtastic raw frames.
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 24 {
+        migrate_v24(connection)?;
+    }
+
+    // Version 25 keeps which nodes each source has marked as favorite.
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 25 {
+        connection.execute_batch(SOURCE_FAVORITES_SCHEMA)?;
+        connection.execute_batch("PRAGMA user_version = 25;")?;
+    }
+
+    // Version 26 keeps the `reply_id` of text messages, which ties a Nexus
+    // reply to the command it answers, filled back from the raw frames.
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 26 {
+        migrate_v26(connection)?;
+    }
+    Ok(())
+}
+
+fn migrate_v26(connection: &Connection) -> Result<()> {
+    ensure_column(connection, "messages", "reply_id", "INTEGER")?;
+    let transaction = connection.unchecked_transaction()?;
+    {
+        let mut frames =
+            transaction.prepare("SELECT frame FROM raw_frames WHERE kind = 3 ORDER BY id")?;
+        // `packet_id > 0` lets SQLite use the partial unique index.
+        let mut update = transaction.prepare(
+            "UPDATE messages SET reply_id = ?3
+             WHERE from_num = ?1 AND packet_id = ?2 AND packet_id > 0 AND reply_id IS NULL",
+        )?;
+        let mut rows = frames.query([])?;
+        while let Some(row) = rows.next()? {
+            let frame: Vec<u8> = row.get(0)?;
+            let Ok(packet) = pb::MeshPacket::decode(frame.as_slice()) else {
+                continue;
+            };
+            let Some(pb::mesh_packet::PayloadVariant::Decoded(data)) = &packet.payload_variant
+            else {
+                continue;
+            };
+            if data.reply_id == 0 || data.portnum != pb::PortNum::TextMessageApp as i32 {
+                continue;
+            }
+            update.execute(params![
+                i64::from(packet.from),
+                i64::from(packet.id),
+                i64::from(data.reply_id)
+            ])?;
+        }
+    }
+    transaction.execute_batch("PRAGMA user_version = 26;")?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Favorites per source (schema v25).
+///
+/// `source_favorites` holds the newest `is_favorite` a source reported for a
+/// node: from its node DB, or from an admin message an app sent it through the
+/// mux. `source_node_dumps` holds when each source last started sending its
+/// node DB; a row older than that was not in the newest dump, so the node was
+/// dropped from the source's node DB and no longer counts.
+pub(crate) const SOURCE_FAVORITES_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS source_favorites (
+    source_num INTEGER NOT NULL,
+    node_num INTEGER NOT NULL,
+    favorite INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (source_num, node_num)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS source_node_dumps (
+    source_num INTEGER PRIMARY KEY,
+    dump_at INTEGER NOT NULL
+);
+";
+
+fn set_source_favorite(
+    connection: &Connection,
+    source_num: u32,
+    node_num: u32,
+    favorite: bool,
+    now: i64,
+) -> Result<()> {
+    execute_cached(
+        connection,
+        "INSERT INTO source_favorites (source_num, node_num, favorite, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (source_num, node_num) DO UPDATE SET
+             favorite = excluded.favorite, updated_at = excluded.updated_at",
+        params![i64::from(source_num), i64::from(node_num), favorite, now],
+    )?;
+    Ok(())
+}
+
+/// An app changing a favorite through the mux: an admin message to its own node.
+fn record_favorite_admin(connection: &Connection, packet: &pb::MeshPacket, now: i64) -> Result<()> {
+    let Some(pb::mesh_packet::PayloadVariant::Decoded(data)) = &packet.payload_variant else {
+        return Ok(());
+    };
+    if data.portnum != pb::PortNum::AdminApp as i32 || packet.to != packet.from {
+        return Ok(());
+    }
+    let Ok(admin) = pb::AdminMessage::decode(data.payload.as_slice()) else {
+        return Ok(());
+    };
+    match admin.payload_variant {
+        Some(pb::admin_message::PayloadVariant::SetFavoriteNode(node)) => {
+            set_source_favorite(connection, packet.from, node, true, now)
+        }
+        Some(pb::admin_message::PayloadVariant::RemoveFavoriteNode(node)) => {
+            set_source_favorite(connection, packet.from, node, false, now)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Columns of `nodes` that the OK to MQTT flag fills (schema v24).
+const OK_TO_MQTT_NODE_COLUMNS: [(&str, &str); 3] = [
+    ("ok_to_mqtt", "INTEGER"),
+    ("ok_to_mqtt_at", "INTEGER"),
+    ("ok_to_mqtt_changes", "INTEGER NOT NULL DEFAULT 0"),
+];
+
+fn migrate_v24(connection: &Connection) -> Result<()> {
+    ensure_column(connection, "packets", "ok_to_mqtt", "INTEGER")?;
+    for (column, definition) in OK_TO_MQTT_NODE_COLUMNS {
+        ensure_column(connection, "nodes", column, definition)?;
+    }
+    let transaction = connection.unchecked_transaction()?;
+    {
+        // Raw frames keep the packet as it was stored (decrypted when we
+        // could), so the flag of every packet still within retention can be
+        // read back. Older packets stay unknown.
+        let mut frames = transaction.prepare(
+            "SELECT frame, received_at, gateway FROM raw_frames
+             WHERE kind = 3 AND source <> 'client' ORDER BY id",
+        )?;
+        let mut rows = frames.query([])?;
+        while let Some(row) = rows.next()? {
+            let frame: Vec<u8> = row.get(0)?;
+            let heard_at: i64 = row.get(1)?;
+            let gateway: i64 = row.get(2)?;
+            let Ok(packet) = pb::MeshPacket::decode(frame.as_slice()) else {
+                continue;
+            };
+            let own = gateway == i64::from(packet.from);
+            record_ok_to_mqtt(&transaction, &packet, own, heard_at)?;
+        }
+    }
+    transaction.execute_batch("PRAGMA user_version = 24;")?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// `packets.ok_to_mqtt`: the sender allows MQTT uplink (Data bitfield bit 0).
+const OK_TO_MQTT_YES: i64 = 1;
+/// The bitfield is there and the bit is clear: gateways must not upload it.
+const OK_TO_MQTT_NO: i64 = 0;
+/// No bitfield at all (older firmware, some modules); gateways treat it as
+/// not OK too.
+const OK_TO_MQTT_UNSET: i64 = -1;
+
+/// The sender's OK to MQTT flag, when the packet is decoded. Encrypted
+/// packets keep the flag inside the ciphertext: unknown (`None`).
+///
+/// `own`: the packet comes from the node that hands it to us. A node gives
+/// its app its own packets (telemetry above all) before `perhapsEncode` adds
+/// the bitfield, so a missing one says nothing there: unknown too.
+fn ok_to_mqtt_flag(packet: &pb::MeshPacket, own: bool) -> Option<i64> {
+    let data = muxtastic_core::packet::decoded(packet)?;
+    Some(match data.bitfield {
+        None if own => return None,
+        None => OK_TO_MQTT_UNSET,
+        Some(bits) if bits & 1 != 0 => OK_TO_MQTT_YES,
+        Some(_) => OK_TO_MQTT_NO,
+    })
+}
+
+fn ok_to_mqtt_label(flag: Option<i64>) -> Option<&'static str> {
+    match flag? {
+        OK_TO_MQTT_YES => Some("yes"),
+        OK_TO_MQTT_NO => Some("no"),
+        _ => Some("unset"),
+    }
+}
+
+/// Store the OK to MQTT flag of a decoded packet on its packet row, and on
+/// its sender when the packet speaks for the sender's own setting.
+///
+/// A NodeInfo reply (`request_id` set) does not: Meshtastic 2.8 relays answer
+/// NodeInfo requests from their cache in the target's name, with the relay's
+/// own OK to MQTT setting (TrafficManagementModule). Packets without a
+/// bitfield say nothing about the setting either.
+fn record_ok_to_mqtt(
+    connection: &Connection,
+    packet: &pb::MeshPacket,
+    own: bool,
+    heard_at: i64,
+) -> Result<()> {
+    let Some(flag) = ok_to_mqtt_flag(packet, own) else {
+        return Ok(());
+    };
+    if packet.id != 0 {
+        execute_cached(
+            connection,
+            // `packet_id > 0` lets SQLite use the partial unique index.
+            "UPDATE packets SET ok_to_mqtt = ?3
+             WHERE from_num = ?1 AND packet_id = ?2 AND packet_id > 0 AND ok_to_mqtt IS NULL",
+            params![packet.from as i64, packet.id as i64, flag],
+        )?;
+    }
+    let nodeinfo_reply = muxtastic_core::packet::decoded(packet).is_some_and(|data| {
+        data.portnum == pb::PortNum::NodeinfoApp as i32 && data.request_id != 0
+    });
+    if flag == OK_TO_MQTT_UNSET || nodeinfo_reply || packet.from == 0 {
+        return Ok(());
+    }
+    execute_cached(
+        connection,
+        "UPDATE nodes SET
+            ok_to_mqtt_changes = ok_to_mqtt_changes
+                + (ok_to_mqtt IS NOT NULL AND ok_to_mqtt <> ?2),
+            ok_to_mqtt = ?2,
+            ok_to_mqtt_at = ?3
+         WHERE num = ?1 AND (ok_to_mqtt_at IS NULL OR ok_to_mqtt_at <= ?3)",
+        params![packet.from as i64, flag, heard_at],
+    )?;
+    Ok(())
+}
+
+/// Columns of `jraw_nodes` that MeshCore adverts fill (schema v23).
+const ADVERT_COLUMNS: [(&str, &str); 12] = [
+    ("advert_ts", "INTEGER"),
+    ("advert_heard_at", "INTEGER"),
+    ("first_advert_at", "INTEGER"),
+    ("advert_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("min_hops", "INTEGER"),
+    ("advert_hash_size", "INTEGER"),
+    ("advert_scope", "INTEGER"),
+    ("advert_frame_id", "INTEGER"),
+    ("advert_data_len", "INTEGER"),
+    ("stale_adverts", "INTEGER NOT NULL DEFAULT 0"),
+    ("clock_backsteps", "INTEGER NOT NULL DEFAULT 0"),
+    ("position_changes", "INTEGER NOT NULL DEFAULT 0"),
+];
+
+fn migrate_v23(connection: &Connection) -> Result<()> {
+    for (column, definition) in ADVERT_COLUMNS {
+        ensure_column(connection, "jraw_nodes", column, definition)?;
+    }
+    let transaction = connection.unchecked_transaction()?;
+    {
+        // Invalid adverts are counted in `bad_announces` from now on; the
+        // replay counts the stored ones again. Names and positions stay:
+        // the retention cleanup may have removed the adverts they came from.
+        transaction.execute("UPDATE jraw_nodes SET bad_announces = 0 WHERE kind = 1", [])?;
+        let mut adverts = transaction.prepare(
+            "SELECT id, frame, received_at FROM raw_frames
+             WHERE kind = 1 AND payload_type = 4 ORDER BY id",
+        )?;
+        let mut rows = adverts.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let frame: Vec<u8> = row.get(1)?;
+            let heard_at: i64 = row.get(2)?;
+            if let Some(info) = parse_meshcore_frame(&frame) {
+                meshcore_advert_node(&transaction, &info, &frame, id, heard_at)?;
+            }
+        }
+    }
+    transaction.execute_batch("PRAGMA user_version = 23;")?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// What one received MeshCore advert (raw frame `frame_id`) says about its
+/// node. Only adverts whose signature checks out count; the others are
+/// counted in `bad_announces` and change nothing else. A copy of an advert
+/// already heard (same packet hash) only lowers `min_hops`, and counts as
+/// stale when the node has sent a newer one since. A new advert sets the
+/// node's name, type, position, FEAT fields, clock and region.
+fn meshcore_advert_node(
+    connection: &Connection,
+    info: &MeshCoreInfo,
+    frame: &[u8],
+    frame_id: i64,
+    heard_at: i64,
+) -> Result<()> {
+    if info.payload_type != 0x04 {
+        return Ok(());
+    }
+    let (Some(key), Some(valid), Some(timestamp)) = (
+        info.public_key.as_deref(),
+        info.advert_signature_valid(frame),
+        info.advert_timestamp,
+    ) else {
+        return Ok(());
+    };
+    let hash = hex(key);
+    if !valid {
+        execute_cached(
+            connection,
+            "UPDATE jraw_nodes SET bad_announces = bad_announces + 1
+             WHERE kind = 1 AND node_hash = ?1",
+            params![hash],
+        )?;
+        return Ok(());
+    }
+    let timestamp = i64::from(timestamp);
+    if let Some(hops) = info.hop_count() {
+        execute_cached(
+            connection,
+            "UPDATE jraw_nodes SET min_hops = MIN(COALESCE(min_hops, ?2), ?2)
+             WHERE kind = 1 AND node_hash = ?1",
+            params![hash, hops as i64],
+        )?;
+    }
+    let packet_hash = info.packet_hash(frame).to_vec();
+    let copy: bool = connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM raw_frames
+                           WHERE kind = 1 AND packet_hash = ?1 AND id < ?2)",
+        )?
+        .query_row(params![packet_hash, frame_id], |row| row.get(0))?;
+    let Some((newest, latitude, longitude)) = connection
+        .prepare_cached(
+            "SELECT advert_ts, latitude, longitude FROM jraw_nodes
+             WHERE kind = 1 AND node_hash = ?1",
+        )?
+        .query_row(params![hash], |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, Option<f64>>(1)?,
+                row.get::<_, Option<f64>>(2)?,
+            ))
+        })
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let older = newest.is_some_and(|newest| timestamp < newest);
+    if copy {
+        if older {
+            execute_cached(
+                connection,
+                "UPDATE jraw_nodes SET stale_adverts = stale_adverts + 1
+                 WHERE kind = 1 AND node_hash = ?1",
+                params![hash],
+            )?;
+        }
+        return Ok(());
+    }
+    let position = advert_degrees(info);
+    // Only a node we already follow can move; the first advert after an
+    // upgrade sets the baseline.
+    let moved = newest.is_some()
+        && matches!((position, latitude, longitude), (Some((lat, lon)), Some(old_lat), Some(old_lon))
+            if (lat - old_lat).abs() > 1e-7 || (lon - old_lon).abs() > 1e-7);
+    // Only a flood carries the sender's hash size; a zero-hop advert's path
+    // length byte is plain 0.
+    let hash_size = matches!(info.route_type, 0 | 1).then_some(i64::from(info.path_hash_size));
+    execute_cached(
+        connection,
+        "UPDATE jraw_nodes SET
+            name = COALESCE(?2, name),
+            public_key = ?3,
+            node_type = ?4,
+            latitude = COALESCE(?5, latitude),
+            longitude = COALESCE(?6, longitude),
+            advert_feat1 = ?7,
+            advert_feat2 = ?8,
+            advert_ts = ?9,
+            advert_heard_at = ?10,
+            first_advert_at = COALESCE(first_advert_at, ?10),
+            advert_count = advert_count + 1,
+            clock_backsteps = clock_backsteps + ?11,
+            position_changes = position_changes + ?12,
+            advert_hash_size = COALESCE(?13, advert_hash_size),
+            advert_scope = ?14,
+            advert_frame_id = ?15,
+            advert_data_len = ?16
+         WHERE kind = 1 AND node_hash = ?1",
+        params![
+            hash,
+            info.node_name,
+            key,
+            info.node_type.map(i64::from),
+            position.map(|(lat, _)| lat),
+            position.map(|(_, lon)| lon),
+            info.advert_feat1.map(i64::from),
+            info.advert_feat2.map(i64::from),
+            timestamp,
+            heard_at,
+            i64::from(older),
+            i64::from(moved),
+            hash_size,
+            info.transport_codes.map(|[scope, _]| i64::from(scope)),
+            frame_id,
+            info.advert_data_len.map(|len| len as i64),
+        ],
+    )?;
+    Ok(())
+}
+
+fn migrate_v20(connection: &Connection) -> Result<()> {
+    ensure_column(connection, "jraw_nodes", "aspect", "TEXT")?;
+    ensure_column(
+        connection,
+        "jraw_nodes",
+        "bad_announces",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    let transaction = connection.unchecked_transaction()?;
+    {
+        let mut announces = transaction.prepare(
+            "SELECT id, frame FROM raw_frames WHERE kind = 2 AND route_type = 1 ORDER BY id",
+        )?;
+        let mut rename =
+            transaction.prepare("UPDATE raw_frames SET node_name = ?2 WHERE id = ?1")?;
+        let mut rows = announces.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let frame: Vec<u8> = row.get(1)?;
+            let Some(info) = parse_reticulum_frame(&frame) else {
+                continue;
+            };
+            let Some(announce) = &info.announce else {
+                continue;
+            };
+            rename.execute(params![id, info.node_name])?;
+            reticulum_announce_node(&transaction, &info.destination_hash, announce)?;
+        }
+    }
+    transaction.execute_batch("PRAGMA user_version = 20;")?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Keep what a decoded announce says about its destination's node row. Only
+/// announces RNS would accept may name it; the others are counted.
+fn reticulum_announce_node(
+    connection: &Connection,
+    destination_hash: &str,
+    announce: &ReticulumAnnounce,
+) -> Result<()> {
+    if announce.valid() {
+        execute_cached(
+            connection,
+            "UPDATE jraw_nodes SET
+                name = COALESCE(?2, name),
+                aspect = COALESCE(?3, aspect)
+             WHERE kind = 2 AND node_hash = ?1",
+            params![destination_hash, announce.name, announce.aspect],
+        )?;
+    } else {
+        execute_cached(
+            connection,
+            "UPDATE jraw_nodes SET bad_announces = bad_announces + 1
+             WHERE kind = 2 AND node_hash = ?1",
+            params![destination_hash],
+        )?;
+    }
     Ok(())
 }
 
@@ -1380,9 +1923,8 @@ fn migrate_v19(connection: &Connection) -> Result<()> {
                AND sf_tier IS NOT NULL AND public_key IS NOT NULL
              ORDER BY id",
         )?;
-        let mut update = transaction.prepare(
-            "UPDATE jraw_nodes SET sf_tier = ?2 WHERE kind = 1 AND node_hash = ?1",
-        )?;
+        let mut update = transaction
+            .prepare("UPDATE jraw_nodes SET sf_tier = ?2 WHERE kind = 1 AND node_hash = ?1")?;
         let mut rows = adverts.query([])?;
         while let Some(row) = rows.next()? {
             let key: Vec<u8> = row.get(0)?;
@@ -1415,12 +1957,10 @@ fn migrate_v17(connection: &Connection) -> Result<()> {
     ensure_column(connection, "raw_frames", "path_hash_size", "INTEGER")?;
     let transaction = connection.unchecked_transaction()?;
     {
-        let mut frames = transaction.prepare(
-            "SELECT id, frame FROM raw_frames WHERE kind = 1 AND packet_hash IS NULL",
-        )?;
-        let mut update = transaction.prepare(
-            "UPDATE raw_frames SET packet_hash = ?2, path_hash_size = ?3 WHERE id = ?1",
-        )?;
+        let mut frames = transaction
+            .prepare("SELECT id, frame FROM raw_frames WHERE kind = 1 AND packet_hash IS NULL")?;
+        let mut update = transaction
+            .prepare("UPDATE raw_frames SET packet_hash = ?2, path_hash_size = ?3 WHERE id = ?1")?;
         let mut rows = frames.query([])?;
         while let Some(row) = rows.next()? {
             let frame: Vec<u8> = row.get(1)?;
@@ -1692,6 +2232,7 @@ fn ensure_column(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_frame(
     connection: &Connection,
     frame: &pb::FromRadio,
@@ -1705,6 +2246,31 @@ fn apply_frame(
     let Some(variant) = &frame.payload_variant else {
         return Ok(());
     };
+    // A source's node DB: its favorites, and when it started sending them.
+    if source == DbSource::Physical {
+        let source_num = receiver
+            .and_then(|receiver| receiver.strip_prefix('!'))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok());
+        match (variant, source_num) {
+            (from_radio::PayloadVariant::MyInfo(info), _) if info.my_node_num != 0 => {
+                execute_cached(
+                    connection,
+                    "INSERT INTO source_node_dumps (source_num, dump_at) VALUES (?1, ?2)
+                     ON CONFLICT (source_num) DO UPDATE SET dump_at = excluded.dump_at",
+                    params![i64::from(info.my_node_num), now],
+                )?;
+            }
+            (from_radio::PayloadVariant::NodeInfo(node), Some(source_num))
+                if node.num != 0 && node.num != source_num =>
+            {
+                set_source_favorite(connection, source_num, node.num, node.is_favorite, now)?;
+            }
+            _ => {}
+        }
+    }
+    if let (DbSource::Client, from_radio::PayloadVariant::Packet(packet)) = (source, variant) {
+        record_favorite_admin(connection, packet, now)?;
+    }
     match variant {
         from_radio::PayloadVariant::Channel(channel) => {
             upsert_channel(connection, channel, receiver, now)
@@ -1741,6 +2307,11 @@ fn apply_frame(
                 was_decrypted,
                 now,
             )
+        }
+        // What a node tells its app about itself (queue, identity,
+        // firmware) only comes straight from the node.
+        other if matches!(source, DbSource::Physical) => {
+            crate::telemetry_db::record_status(connection, other, receiver, now)
         }
         _ => Ok(()),
     }
@@ -1807,6 +2378,11 @@ fn apply_packet(
         decrypted,
         now,
     )?;
+    // What an app hands its node has no bitfield yet: the node adds it.
+    if source != DbSource::Client {
+        let own = receiver_num(receiver, packet) == packet.from;
+        record_ok_to_mqtt(connection, packet, own, now)?;
+    }
     if let Some(receiver) = receiver {
         let fresh = insert_reception(
             connection,
@@ -1843,6 +2419,15 @@ fn apply_packet(
         apply_position_packet(connection, packet, source, now)?;
     } else if data.portnum == pb::PortNum::TracerouteApp as i32 {
         insert_traceroute(connection, packet, data, source, receiver, decrypted, now)?;
+    } else if data.portnum == pb::PortNum::TelemetryApp as i32 {
+        crate::telemetry_db::record_packet(
+            connection,
+            packet,
+            data,
+            source.as_str(),
+            receiver,
+            now,
+        )?;
     }
     Ok(true)
 }
@@ -1950,6 +2535,15 @@ fn insert_packet(
     Ok(())
 }
 
+/// The NodeNum of the node that handed us `packet` (`!hex` receiver id), or
+/// the sender when there is none.
+fn receiver_num(receiver: Option<&str>, packet: &pb::MeshPacket) -> u32 {
+    receiver
+        .and_then(|receiver| receiver.strip_prefix('!'))
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        .unwrap_or(packet.from)
+}
+
 fn insert_meshtastic_raw(
     connection: &Connection,
     packet: &pb::MeshPacket,
@@ -1968,10 +2562,7 @@ fn insert_meshtastic_raw(
         }
     }
 
-    let gateway = receiver
-        .and_then(|receiver| receiver.strip_prefix('!'))
-        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-        .unwrap_or(packet.from);
+    let gateway = receiver_num(receiver, packet);
     let frame = packet.encode_to_vec();
     let frame_len = frame.len() as i64;
     let payload_name =
@@ -2231,9 +2822,9 @@ fn insert_message(
         "INSERT OR IGNORE INTO messages
          (packet_id, from_num, to_num, channel, channel_name, decrypted, text, rx_time,
           rx_snr, rx_rssi, rx_frequency_error, rx_coding_rate, rx_sf_tier, hop_limit,
-          hop_start, via_mqtt, source, received_at)
+          hop_start, via_mqtt, source, received_at, reply_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                 ?17, ?18)",
+                 ?17, ?18, ?19)",
         params![
             packet.id as i64,
             packet.from as i64,
@@ -2253,6 +2844,7 @@ fn insert_message(
             packet.via_mqtt as i64,
             source.as_str(),
             now,
+            (data.reply_id != 0).then_some(i64::from(data.reply_id)),
         ],
     )?;
     Ok(())
@@ -2604,6 +3196,7 @@ fn apply_raw(connection: &Connection, raw: &RawTunnelFrame, now: i64) -> Result<
             raw.sf_tier.map(i64::from),
         ],
     )?;
+    let frame_id = connection.last_insert_rowid();
 
     if let Some(info) = &meshcore {
         let advert = info.payload_type == 0x04;
@@ -2614,42 +3207,53 @@ fn apply_raw(connection: &Connection, raw: &RawTunnelFrame, now: i64) -> Result<
             _ => info.sender_hash.clone(),
         };
         if let Some(hash) = &node_key {
+            // What an advert says goes through `meshcore_advert_node`,
+            // which checks its signature first.
             upsert_jraw_node(
                 connection,
                 RawTunnelKind::MeshCore,
                 hash,
-                advert.then_some(info.node_name.as_deref()).flatten(),
-                advert.then_some(info.public_key.as_deref()).flatten(),
-                advert.then_some(info.node_type.map(i64::from)).flatten(),
-                advert_degrees(info),
+                None,
+                None,
+                None,
+                None,
                 raw.gateway,
                 now,
             )?;
         }
+        let valid = info.advert_signature_valid(&raw.frame) == Some(true);
         // An advert with an empty path was heard straight from its node, so
         // its SF is the node's own.
-        if let (true, Some(key), Some(sf_tier)) =
-            (advert && info.path_hex.is_empty(), &info.public_key, raw.sf_tier)
-        {
+        if let (true, Some(key), Some(sf_tier)) = (
+            advert && valid && info.path_hex.is_empty(),
+            &info.public_key,
+            raw.sf_tier,
+        ) {
             execute_cached(
                 connection,
                 "UPDATE jraw_nodes SET sf_tier = ?2 WHERE kind = 1 AND node_hash = ?1",
                 params![hex(key), i64::from(sf_tier)],
             )?;
         }
+        meshcore_advert_node(connection, info, &raw.frame, frame_id, now)?;
     } else if let Some(info) = &reticulum {
         if info.packet_type == 1 {
+            // A key and name RNS would reject must not stick to the node.
+            let trusted = info.announce.as_ref().is_some_and(ReticulumAnnounce::valid);
             upsert_jraw_node(
                 connection,
                 RawTunnelKind::RNode,
                 &info.destination_hash,
-                info.node_name.as_deref(),
-                info.public_key.as_deref(),
+                info.node_name.as_deref().filter(|_| trusted),
+                info.public_key.as_deref().filter(|_| trusted),
                 None,
                 None,
                 raw.gateway,
                 now,
             )?;
+            if let Some(announce) = &info.announce {
+                reticulum_announce_node(connection, &info.destination_hash, announce)?;
+            }
         }
     }
 
@@ -3274,12 +3878,7 @@ fn count_buckets(counts: HashMap<String, i64>, limit: usize) -> Counted {
     Counted { rows, total }
 }
 
-fn grouped_counts(
-    connection: &Connection,
-    sql: &str,
-    kind: i64,
-    limit: usize,
-) -> Result<Counted> {
+fn grouped_counts(connection: &Connection, sql: &str, kind: i64, limit: usize) -> Result<Counted> {
     let mut statement = connection.prepare_cached(sql)?;
     let rows = statement.query_map(params![kind], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
@@ -3396,9 +3995,21 @@ fn jraw_stats(
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        cards.push(card("Nodes", nodes, format!("{nodes_24h} heard in 24h · {named} named")));
-        cards.push(card("Repeaters", repeaters, format!("{rooms} room servers")));
-        cards.push(card("With position", positioned, "advertised a location".to_owned()));
+        cards.push(card(
+            "Nodes",
+            nodes,
+            format!("{nodes_24h} heard in 24h · {named} named"),
+        ));
+        cards.push(card(
+            "Repeaters",
+            repeaters,
+            format!("{rooms} room servers"),
+        ));
+        cards.push(card(
+            "With position",
+            positioned,
+            "advertised a location".to_owned(),
+        ));
 
         // Everything below needs the frames themselves: decrypt group
         // messages and resolve path hashes for the last 24 hours.
@@ -3740,7 +4351,11 @@ fn hourly_breakdown(
         );
         let mut source = BreakdownBuilder::new("source", "By how it arrived", "", slots);
         // `+received_at` keeps SQLite off the index (see BREAKDOWN_SCAN_SECS).
-        let column = if until - since > BREAKDOWN_SCAN_SECS { "+received_at" } else { "received_at" };
+        let column = if until - since > BREAKDOWN_SCAN_SECS {
+            "+received_at"
+        } else {
+            "received_at"
+        };
         let mut statement = connection.prepare_cached(&format!(
             "SELECT ((received_at + ?4) / ?3) * ?3 - ?4, channel, channel_name, portnum, source,
                     via_mqtt, hop_start, hop_limit, COUNT(*)
@@ -3754,7 +4369,12 @@ fn hourly_breakdown(
             };
             let count: i64 = row.get(8)?;
             let channel_name: String = row.get(2)?;
-            channel.add(slot, mesh_channel_label(row.get(1)?, &channel_name), 0, count);
+            channel.add(
+                slot,
+                mesh_channel_label(row.get(1)?, &channel_name),
+                0,
+                count,
+            );
             let port = row
                 .get::<_, Option<i64>>(3)?
                 .map_or_else(|| "encrypted".to_owned(), portnum_label);
@@ -3769,7 +4389,10 @@ fn hourly_breakdown(
                 _ => ("unknown".to_owned(), 100),
             };
             hops.add(slot, label, order, count);
-            let arrived = match (row.get::<_, String>(4)?.as_str(), row.get::<_, i64>(5)? != 0) {
+            let arrived = match (
+                row.get::<_, String>(4)?.as_str(),
+                row.get::<_, i64>(5)? != 0,
+            ) {
                 ("mqtt", _) => "MQTT broker",
                 ("client", _) => "client app",
                 (_, true) => "LoRa, via_mqtt flag set",
@@ -3777,7 +4400,12 @@ fn hourly_breakdown(
             };
             source.add(slot, arrived.to_owned(), 0, count);
         }
-        charts.extend([channel.build(), portnum.build(), hops.build(), source.build()]);
+        charts.extend([
+            channel.build(),
+            portnum.build(),
+            hops.build(),
+            source.build(),
+        ]);
     } else if kind == BREAKDOWN_ADSB {
         // ADS-B frames (OxiMesh JRAW type 3), one row per frame.
         let mut message = BreakdownBuilder::new("message", "By message", "every frame", slots);
@@ -3852,7 +4480,11 @@ fn hourly_breakdown(
             let (payload, route): (String, String) = (row.get(1)?, row.get(2)?);
             // Reticulum stores the packet type as the route and the context
             // as the payload; show the packet type first.
-            let (a, b) = if meshcore { (payload, route) } else { (route, payload) };
+            let (a, b) = if meshcore {
+                (payload, route)
+            } else {
+                (route, payload)
+            };
             first.add(slot, a, 0, count);
             second.add(slot, b, 0, count);
             let name: String = row.get(3)?;
@@ -4038,7 +4670,8 @@ fn reception_matrix(connection: &Connection, limit: usize) -> Result<ReceptionMa
                 cell.copies += 1;
                 continue;
             }
-            *heard.entry((receiver.clone(), source.clone())).or_default() += i64::from(receiver != own);
+            *heard.entry((receiver.clone(), source.clone())).or_default() +=
+                i64::from(receiver != own);
             packet.cells.push(MatrixCell {
                 receiver,
                 source,
@@ -4077,7 +4710,11 @@ fn reception_matrix(connection: &Connection, limit: usize) -> Result<ReceptionMa
 fn sorted_receivers(heard: HashMap<(String, String), i64>) -> Vec<MatrixReceiver> {
     let mut receivers: Vec<MatrixReceiver> = heard
         .into_iter()
-        .map(|((receiver, source), packets)| MatrixReceiver { receiver, source, packets })
+        .map(|((receiver, source), packets)| MatrixReceiver {
+            receiver,
+            source,
+            packets,
+        })
         .collect();
     receivers.sort_by(|left, right| {
         (left.source != "physical")
@@ -4124,7 +4761,13 @@ impl MatrixNetworks {
                 _ => {}
             }
         }
-        if out == (Self { meshtastic: false, meshcore: false, reticulum: false }) {
+        if out
+            == (Self {
+                meshtastic: false,
+                meshcore: false,
+                reticulum: false,
+            })
+        {
             return Self::default();
         }
         out
@@ -4167,7 +4810,8 @@ fn reception_matrix_for(
     let mut heard: HashMap<(String, String), i64> =
         columns.into_iter().map(|column| (column, 0)).collect();
     for packet in &packets {
-        let own = (packet.network == "meshtastic").then(|| format!("!{:08x}", packet.from_num as u32));
+        let own =
+            (packet.network == "meshtastic").then(|| format!("!{:08x}", packet.from_num as u32));
         for cell in &packet.cells {
             *heard
                 .entry((cell.receiver.clone(), cell.source.clone()))
@@ -4199,13 +4843,12 @@ fn meshcore_matrix(
             .node_name
             .clone()
             .or_else(|| {
-                frame
-                    .sender
-                    .as_ref()
-                    .map(|sender| match (sender.candidates, sender.names.first()) {
+                frame.sender.as_ref().map(|sender| {
+                    match (sender.candidates, sender.names.first()) {
                         (1, Some(name)) => name.clone(),
                         _ => sender.hash.clone(),
-                    })
+                    }
+                })
             })
             .or_else(|| frame.sender_hash.clone());
         let channel_label = frame.channel_name.clone().or_else(|| {
@@ -4233,7 +4876,7 @@ fn meshcore_matrix(
                 rx_time: copy.rx_time,
                 rx_snr: copy.rx_snr,
                 rx_rssi: copy.rx_rssi,
-                diagnostics: copy.diagnostics.clone(),
+                diagnostics: copy.diagnostics,
                 hop_start: None,
                 hop_limit: None,
                 relay_node: 0,
@@ -4283,7 +4926,10 @@ fn raw_receivers_since(
         "SELECT DISTINCT gateway, source FROM raw_frames WHERE kind = ?1 AND received_at >= ?2",
     )?;
     let rows = statement.query_map(params![kind, oldest], |row| {
-        Ok((format!("!{:08x}", row.get::<_, i64>(0)? as u32), row.get::<_, String>(1)?))
+        Ok((
+            format!("!{:08x}", row.get::<_, i64>(0)? as u32),
+            row.get::<_, String>(1)?,
+        ))
     })?;
     for row in rows {
         heard.entry(row?).or_default();
@@ -4305,8 +4951,8 @@ fn reticulum_matrix(connection: &Connection, limit: usize) -> Result<ReceptionMa
     // Read newest first; each packet is keyed by its hash (or its own id
     // when the frame is too short to hash).
     let mut order: Vec<Vec<u8>> = Vec::new();
-    let mut groups: HashMap<Vec<u8>, Vec<(i64, MatrixCell, Option<ReticulumInfo>)>> =
-        HashMap::new();
+    type Copies = Vec<(i64, MatrixCell, Option<ReticulumInfo>)>;
+    let mut groups: HashMap<Vec<u8>, Copies> = HashMap::new();
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
         let frame: Vec<u8> = row.get(3)?;
@@ -4351,10 +4997,9 @@ fn reticulum_matrix(connection: &Connection, limit: usize) -> Result<ReceptionMa
         let info = first_info.clone();
         let mut cells: Vec<MatrixCell> = Vec::new();
         for (_, cell, _) in copies {
-            if let Some(existing) = cells
-                .iter_mut()
-                .find(|existing| existing.receiver == cell.receiver && existing.source == cell.source)
-            {
+            if let Some(existing) = cells.iter_mut().find(|existing| {
+                existing.receiver == cell.receiver && existing.source == cell.source
+            }) {
                 existing.copies += 1;
                 continue;
             }
@@ -4362,9 +5007,13 @@ fn reticulum_matrix(connection: &Connection, limit: usize) -> Result<ReceptionMa
         }
         let type_label = info.as_ref().map(|info| {
             let packet_type = reticulum_packet_type_name(info.packet_type);
-            match info.context {
+            let label = match info.context {
                 0 => packet_type.to_owned(),
                 context => format!("{packet_type} · {}", reticulum_context_name(context)),
+            };
+            match info.announce.as_ref().and_then(|announce| announce.app) {
+                Some(app) => format!("{label} · {app}"),
+                None => label,
             }
         });
         packets.push(MatrixPacket {
@@ -4403,7 +5052,6 @@ fn reticulum_matrix(connection: &Connection, limit: usize) -> Result<ReceptionMa
         packets,
     })
 }
-
 
 fn node_receptions(connection: &Connection, from_num: i64, limit: usize) -> Result<Vec<Reception>> {
     let limit = limit.clamp(1, 2000) as i64;
@@ -4478,7 +5126,10 @@ fn meshcore_traces(connection: &Connection, limit: usize) -> Result<Vec<MeshCore
         let received_at: i64 = row.get(4)?;
         let diagnostics = RxDiagnostics::from_row(row, 5)?;
         let (key, tag) = if let Some(trace) = &info.trace {
-            (format!("trace:{}", hex(&info.packet_hash(&frame))), trace.tag)
+            (
+                format!("trace:{}", hex(&info.packet_hash(&frame))),
+                trace.tag,
+            )
         } else if let Some(discover) = &info.discover {
             (format!("discover:{:08x}", discover.tag), discover.tag)
         } else {
@@ -4486,7 +5137,11 @@ fn meshcore_traces(connection: &Connection, limit: usize) -> Result<Vec<MeshCore
         };
         let at = *index.entry(key).or_insert_with(|| {
             out.push(MeshCoreTraceEntry {
-                kind: if info.trace.is_some() { "trace" } else { "discover" },
+                kind: if info.trace.is_some() {
+                    "trace"
+                } else {
+                    "discover"
+                },
                 tag: format!("{tag:08x}"),
                 first_heard: received_at,
                 last_heard: received_at,
@@ -4555,7 +5210,9 @@ fn meshcore_traces(connection: &Connection, limit: usize) -> Result<Vec<MeshCore
                         diagnostics,
                         node,
                         node_type: discover.node_type.map(i64::from),
-                        snr_at_node: discover.snr_quarters.map(|quarters| f64::from(quarters) / 4.0),
+                        snr_at_node: discover
+                            .snr_quarters
+                            .map(|quarters| f64::from(quarters) / 4.0),
                         prefix_only: discover
                             .public_key
                             .as_ref()
@@ -4674,7 +5331,13 @@ fn meshcore_relays(
         }
     }
     let mut list: Vec<(String, Relay)> = relays.into_iter().collect();
-    list.sort_by(|left, right| right.1.frames.cmp(&left.1.frames).then_with(|| left.0.cmp(&right.0)));
+    list.sort_by(|left, right| {
+        right
+            .1
+            .frames
+            .cmp(&left.1.frames)
+            .then_with(|| left.0.cmp(&right.0))
+    });
     list.truncate(limit);
     let mut series = Vec::new();
     let relays = list
@@ -4788,7 +5451,8 @@ const NODE_COLUMNS: &str = "n.num, n.node_id, n.long_name, n.short_name, n.hw_mo
     lp.hop_limit AS last_hop_limit,
     COALESCE((SELECT GROUP_CONCAT(DISTINCT s.receiver) FROM reception_summary s
               WHERE s.from_num = n.num), '') AS gateways,
-    ns.sf_tier, ns.heard_at";
+    ns.sf_tier, ns.heard_at,
+    n.ok_to_mqtt, n.ok_to_mqtt_at, n.ok_to_mqtt_changes";
 
 /// Nodes joined with their most recent packet (one index probe per node).
 const NODE_FROM: &str = "nodes n
@@ -4799,8 +5463,14 @@ const NODE_FROM: &str = "nodes n
 
 fn node_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
     let hw_model: Option<i64> = row.get(4)?;
+    let num: i64 = row.get(0)?;
+    let key: Option<Vec<u8>> = row.get(17)?;
+    let key_num = key
+        .as_deref()
+        .and_then(meshtastic_key_node_num)
+        .map(i64::from);
     Ok(Node {
-        num: row.get(0)?,
+        num,
         node_id: row.get(1)?,
         long_name: row.get(2)?,
         short_name: row.get(3)?,
@@ -4818,7 +5488,15 @@ fn node_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
         latitude_i: row.get(14)?,
         longitude_i: row.get(15)?,
         altitude: row.get(16)?,
-        public_key: row.get::<_, Option<Vec<u8>>>(17)?.map(|key| hex(&key)),
+        public_key: key.as_deref().map(hex),
+        key_num,
+        id_kind: match key_num {
+            Some(derived) if derived == num => "2.8",
+            Some(_) => "legacy",
+            None => "unknown",
+        },
+        key_twins: Vec::new(),
+        key_shared: false,
         updated_at: row.get(18)?,
         source: row.get(19)?,
         channel: row.get(20)?,
@@ -4828,6 +5506,11 @@ fn node_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
         gateways: row.get(24)?,
         sf_tier: row.get(25)?,
         sf_heard_at: row.get(26)?,
+        ok_to_mqtt: row
+            .get::<_, Option<i64>>(27)?
+            .map(|flag| flag == OK_TO_MQTT_YES),
+        ok_to_mqtt_at: row.get(28)?,
+        ok_to_mqtt_changes: row.get(29)?,
     })
 }
 
@@ -4923,7 +5606,8 @@ fn packet_list(connection: &Connection, filter: &PacketFilter) -> Result<Vec<Pac
                 COALESCE((SELECT m.text FROM messages m
                           WHERE m.from_num = p.from_num AND m.packet_id = p.packet_id
                             AND m.packet_id > 0
-                          LIMIT 1), '')
+                          LIMIT 1), ''),
+                p.ok_to_mqtt
          FROM packets p
          LEFT JOIN nodes fn ON fn.num = p.from_num
          LEFT JOIN nodes tn ON tn.num = p.to_num
@@ -4937,6 +5621,9 @@ fn packet_list(connection: &Connection, filter: &PacketFilter) -> Result<Vec<Pac
                                OR p.channel_name = ?3))
            AND (?4 IS NULL OR p.source = ?4)
            AND (?5 IS NULL OR p.decrypted = ?5)
+           AND (?7 IS NULL OR (?7 = 'unknown' AND p.ok_to_mqtt IS NULL)
+                OR p.ok_to_mqtt = CASE ?7 WHEN 'yes' THEN 1 WHEN 'no' THEN 0
+                                          WHEN 'unset' THEN -1 END)
          ORDER BY p.received_at DESC, p.id DESC
          LIMIT ?6",
     )?;
@@ -4947,7 +5634,8 @@ fn packet_list(connection: &Connection, filter: &PacketFilter) -> Result<Vec<Pac
             filter.channel.as_deref(),
             filter.source.as_deref(),
             decrypted,
-            limit
+            limit,
+            filter.ok_to_mqtt.as_deref()
         ],
         |row| {
             let portnum: Option<i64> = row.get(9)?;
@@ -4980,6 +5668,7 @@ fn packet_list(connection: &Connection, filter: &PacketFilter) -> Result<Vec<Pac
                 reception_count: row.get(19)?,
                 gateway_count: row.get(20)?,
                 gateways: row.get(21)?,
+                ok_to_mqtt: ok_to_mqtt_label(row.get(23)?),
             })
         },
     )?;
@@ -4990,14 +5679,23 @@ fn packet_list(connection: &Connection, filter: &PacketFilter) -> Result<Vec<Pac
     Ok(out)
 }
 
-fn jraw_nodes(connection: &Connection, kind: Option<i64>, limit: usize) -> Result<Vec<JrawNode>> {
+fn jraw_nodes(
+    connection: &Connection,
+    kind: Option<i64>,
+    limit: usize,
+    keys: &MeshCoreKeys,
+) -> Result<Vec<JrawNode>> {
     let limit = limit.clamp(1, 2000) as i64;
     let mut statement = connection.prepare(
         "SELECT j.kind, j.node_hash, j.name, j.node_type, j.public_key,
                 j.first_heard, j.last_heard, j.frames, j.last_gateway,
                 COALESCE(NULLIF(n.long_name, ''), NULLIF(n.short_name, ''),
                          printf('!%08x', j.last_gateway)),
-                j.latitude, j.longitude, j.sf_tier
+                j.latitude, j.longitude, j.sf_tier, j.aspect, j.bad_announces,
+                j.advert_feat2, j.advert_feat1,
+                j.advert_ts, j.advert_heard_at, j.first_advert_at, j.advert_count,
+                j.min_hops, j.advert_hash_size, j.advert_scope, j.advert_frame_id,
+                j.advert_data_len, j.stale_adverts, j.clock_backsteps, j.position_changes
          FROM jraw_nodes j
          LEFT JOIN nodes n ON n.num = j.last_gateway
          WHERE (?1 IS NULL OR j.kind = ?1)
@@ -5022,11 +5720,73 @@ fn jraw_nodes(connection: &Connection, kind: Option<i64>, limit: usize) -> Resul
             latitude: row.get(10)?,
             longitude: row.get(11)?,
             sf_tier: row.get(12)?,
+            app: row
+                .get::<_, Option<String>>(13)?
+                .as_deref()
+                .and_then(destination_label),
+            aspect: row.get(13)?,
+            bad_announces: row.get(14)?,
+            advert_feat1: row.get(16)?,
+            advert_feat2: row.get(15)?,
+            firmware: firmware_tag(row.get(15)?).map(|(label, _)| label),
+            feat2_decoded: firmware_tag(row.get(15)?).map(|(_, explain)| explain),
+            advert: if kind == 1 {
+                let advert_ts: Option<i64> = row.get(17)?;
+                let heard_at: Option<i64> = row.get(18)?;
+                let first: Option<i64> = row.get(19)?;
+                let count: i64 = row.get(20)?;
+                let data_len: Option<i64> = row.get(25)?;
+                Some(AdvertStats {
+                    sent_at: advert_ts,
+                    heard_at,
+                    clock_offset: advert_ts.zip(heard_at).map(|(sent, heard)| sent - heard),
+                    count,
+                    interval: match (first, heard_at) {
+                        (Some(first), Some(last)) if count > 1 => {
+                            Some((last - first) / (count - 1))
+                        }
+                        _ => None,
+                    },
+                    min_hops: row.get(21)?,
+                    hash_size: row.get(22)?,
+                    region_code: row.get(23)?,
+                    region: None,
+                    frame_id: row.get(24)?,
+                    name_cut: data_len.is_some_and(|len| len as usize >= MESHCORE_ADVERT_DATA_MAX),
+                    stale: row.get(26)?,
+                    clock_backsteps: row.get(27)?,
+                    position_changes: row.get(28)?,
+                })
+            } else {
+                None
+            },
         })
     })?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);
+    }
+    // Name the region of region-scoped adverts: the scope code is a keyed
+    // hash of the payload, so it needs the advert itself.
+    let mut frame = connection.prepare_cached("SELECT frame FROM raw_frames WHERE id = ?1")?;
+    for node in &mut out {
+        let Some(advert) = node.advert.as_mut() else {
+            continue;
+        };
+        let (Some(code), Some(id)) = (advert.region_code, advert.frame_id) else {
+            continue;
+        };
+        let Some(bytes) = frame
+            .query_row(params![id], |row| row.get::<_, Vec<u8>>(0))
+            .optional()?
+        else {
+            continue;
+        };
+        if let Some(info) = parse_meshcore_frame(&bytes) {
+            advert.region = keys
+                .region_for(info.payload_type, info.payload(&bytes), code as u16)
+                .map(str::to_owned);
+        }
     }
     Ok(out)
 }
@@ -5159,7 +5919,8 @@ fn node_packets(connection: &Connection, num: i64, limit: usize) -> Result<Vec<P
                 COALESCE((SELECT m.text FROM messages m
                           WHERE m.from_num = p.from_num AND m.packet_id = p.packet_id
                             AND m.packet_id > 0
-                          LIMIT 1), '')
+                          LIMIT 1), ''),
+                p.ok_to_mqtt
          FROM packets p
          WHERE p.from_num = ?1
          ORDER BY p.received_at DESC, p.id DESC LIMIT ?2",
@@ -5190,6 +5951,7 @@ fn node_packets(connection: &Connection, num: i64, limit: usize) -> Result<Vec<P
             hop_start: row.get(17)?,
             hop_limit: row.get(18)?,
             contents: row.get(19)?,
+            ok_to_mqtt: ok_to_mqtt_label(row.get(20)?),
         })
     })?;
     let mut out = Vec::new();
@@ -5208,6 +5970,17 @@ fn nodes(connection: &Connection) -> Result<Vec<Node>> {
     for row in rows {
         out.push(row?);
     }
+    let mut by_key: HashMap<String, Vec<i64>> = HashMap::new();
+    for node in &out {
+        if let (Some(key), Some(_)) = (&node.public_key, node.key_num) {
+            by_key.entry(key.clone()).or_default().push(node.num);
+        }
+    }
+    for node in &mut out {
+        if let Some(group) = node.public_key.as_ref().and_then(|key| by_key.get(key)) {
+            link_key_twins(node, group);
+        }
+    }
     Ok(out)
 }
 
@@ -5216,7 +5989,34 @@ fn node(connection: &Connection, num: i64) -> Result<Option<Node>> {
         "SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.num = ?1"
     ))?;
     let mut rows = statement.query_map(params![num], node_from_row)?;
-    Ok(rows.next().transpose()?)
+    let Some(mut node) = rows.next().transpose()? else {
+        return Ok(None);
+    };
+    if node.key_num.is_some() {
+        let mut twins = connection.prepare_cached(
+            "SELECT num FROM nodes WHERE public_key = (SELECT public_key FROM nodes WHERE num = ?1)",
+        )?;
+        let group = twins
+            .query_map(params![num], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        link_key_twins(&mut node, &group);
+    }
+    Ok(Some(node))
+}
+
+/// Link a node to the other NodeNums (`group`, itself included) heard with
+/// the same public key. A node that moved to 2.8+ shows up twice: under its
+/// old MAC-based number and under crc32(key). Anything else sharing a key
+/// (no crc32 number among them, or several old numbers) is a copied key.
+fn link_key_twins(node: &mut Node, group: &[i64]) {
+    node.key_twins = group
+        .iter()
+        .copied()
+        .filter(|num| *num != node.num)
+        .collect();
+    let renumbered =
+        group.len() == 2 && node.key_num.is_some_and(|derived| group.contains(&derived));
+    node.key_shared = group.len() > 1 && !renumbered;
 }
 
 /// Known MeshCore nodes, for turning the short hashes in frames into names.
@@ -5488,7 +6288,8 @@ fn raw_filter_options(
             // Counting per region would mean checking every frame's code.
             out.regions.push(region(&known.name, &known.name, -1));
         }
-        out.regions.push(region("unknown", "Unknown region code", -1));
+        out.regions
+            .push(region("unknown", "Unknown region code", -1));
     }
     Ok(out)
 }
@@ -5499,7 +6300,8 @@ fn contains_folded(haystack: &str, needle: &str) -> bool {
 
 /// `needle` is already lowercase.
 fn raw_frame_matches(frame: &RawFrame, needle: &str) -> bool {
-    let text = |value: &Option<String>| value.as_deref().is_some_and(|v| contains_folded(v, needle));
+    let text =
+        |value: &Option<String>| value.as_deref().is_some_and(|v| contains_folded(v, needle));
     let hash = |found: &HashMatch| {
         contains_folded(&found.hash, needle)
             || found.names.iter().any(|name| contains_folded(name, needle))
@@ -5545,8 +6347,20 @@ fn raw_frame_from_row(
         .as_ref()
         .map(|info| meshcore_view(info, &frame_bytes, keys, directory))
         .unwrap_or_default();
+    // Decoded on every read, so frames stored by older builds gain it too.
+    let announce = if kind == 2 {
+        parse_reticulum_frame(&frame_bytes).and_then(|info| info.announce)
+    } else {
+        None
+    };
     let rx_snr: Option<f64> = row.get(8)?;
     let rx_rssi: Option<i64> = row.get(7)?;
+    let tag = firmware_tag(
+        meshcore
+            .as_ref()
+            .and_then(|info| info.advert_feat2)
+            .map(i64::from),
+    );
     Ok(RawFrame {
         id: row.get(0)?,
         kind,
@@ -5584,18 +6398,19 @@ fn raw_frame_from_row(
             .and_then(|info| info.node_type)
             .map(i64::from),
         // Frames stored by an older build may lack hashes the parser reads now.
-        sender_hash: row.get::<_, Option<String>>(18)?.or_else(|| {
-            meshcore
-                .as_ref()
-                .and_then(|info| info.sender_hash.clone())
-        }),
+        sender_hash: row
+            .get::<_, Option<String>>(18)?
+            .or_else(|| meshcore.as_ref().and_then(|info| info.sender_hash.clone())),
         destination_hash: row.get::<_, Option<String>>(19)?.or_else(|| {
             meshcore
                 .as_ref()
                 .and_then(|info| info.destination_hash.clone())
         }),
         channel_hash: row.get(20)?,
-        node_name: row.get(21)?,
+        node_name: match &announce {
+            Some(announce) => announce.name.clone(),
+            None => row.get(21)?,
+        },
         public_key: row.get::<_, Option<Vec<u8>>>(22)?.map(|key| hex(&key)),
         received_at: row.get(23)?,
         decrypted: row.get::<_, i64>(24)? != 0 || view.decrypted,
@@ -5612,6 +6427,19 @@ fn raw_frame_from_row(
         trace: view.trace,
         latitude: view.latitude,
         longitude: view.longitude,
+        advert_feat1: meshcore
+            .as_ref()
+            .and_then(|info| info.advert_feat1)
+            .map(i64::from),
+        advert_feat2: meshcore
+            .as_ref()
+            .and_then(|info| info.advert_feat2)
+            .map(i64::from),
+        advert_signature: meshcore
+            .as_ref()
+            .and_then(|info| info.advert_signature_valid(&frame_bytes)),
+        firmware: tag.as_ref().map(|(label, _)| label.clone()),
+        feat2_decoded: tag.map(|(_, explain)| explain),
         last_hop: meshcore
             .as_ref()
             .and_then(|info| last_hop_match(info, directory)),
@@ -5620,6 +6448,7 @@ fn raw_frame_from_row(
         gateway_count: 1,
         best_snr: rx_snr,
         best_rssi: rx_rssi,
+        announce,
     })
 }
 
@@ -5637,7 +6466,10 @@ fn last_hop_match(info: &MeshCoreInfo, directory: &MeshCoreDirectory) -> Option<
             if node.hash.len() > 8 {
                 node.hash.truncate(8);
             }
-            Some(LastHopMatch { node, via: "sender" })
+            Some(LastHopMatch {
+                node,
+                via: "sender",
+            })
         }
     }
 }
@@ -5674,7 +6506,10 @@ fn reception_matches(reception: &FrameReception, needle: &str) -> bool {
     contains_folded(&reception.gateway_id, needle)
         || reception.path.iter().any(hash)
         || reception.trace.iter().any(|hop| hash(&hop.node))
-        || reception.last_hop.as_ref().is_some_and(|hop| hash(&hop.node))
+        || reception
+            .last_hop
+            .as_ref()
+            .is_some_and(|hop| hash(&hop.node))
 }
 
 /// Filters that need the parsed frame. `search` is already lowercase.
@@ -5702,7 +6537,10 @@ impl<'a> ParsedFilter<'a> {
     }
 
     fn matches(&self, frame: &RawFrame) -> bool {
-        if self.decrypted.is_some_and(|wanted| frame.decrypted != wanted) {
+        if self
+            .decrypted
+            .is_some_and(|wanted| frame.decrypted != wanted)
+        {
             return false;
         }
         let region_matches = match self.region {
@@ -6358,6 +7196,8 @@ pub struct PacketFilter {
     pub channel: Option<String>,
     pub source: Option<String>,
     pub decrypted: Option<bool>,
+    /// `yes`, `no`, `unset` or `unknown` (encrypted).
+    pub ok_to_mqtt: Option<String>,
     pub limit: usize,
 }
 
@@ -6388,6 +7228,9 @@ pub struct PacketListEntry {
     pub reception_count: i64,
     pub gateway_count: i64,
     pub gateways: String,
+    /// The sender's OK to MQTT flag: `yes`, `no`, `unset` (no bitfield) or
+    /// null when the packet stayed encrypted.
+    pub ok_to_mqtt: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6417,6 +7260,62 @@ pub struct JrawNode {
     pub longitude: Option<f64>,
     /// SF/TIER of the last advert heard directly (empty path) from the node.
     pub sf_tier: Option<i64>,
+    /// Destination type a Reticulum announce named, as a label.
+    pub app: Option<&'static str>,
+    /// Full Reticulum destination name, e.g. `lxmf.delivery`.
+    pub aspect: Option<String>,
+    /// Reticulum announces RNS would reject (bad signature or hash).
+    pub bad_announces: i64,
+    /// FEAT1/FEAT2 of the node's latest MeshCore advert, as sent.
+    pub advert_feat1: Option<i64>,
+    pub advert_feat2: Option<i64>,
+    /// Firmware FEAT2 names (`ZephCore 1.19.1`, `OxiMesh 0.2.0`,
+    /// `Nexus build 302`), when it is a known tag.
+    pub firmware: Option<String>,
+    /// How that FEAT2 decodes (`'Z' · 0x99 = minor 19, patch 1`).
+    pub feat2_decoded: Option<String>,
+    /// What the node's signed adverts say over time (MeshCore only).
+    pub advert: Option<AdvertStats>,
+}
+
+/// What a MeshCore node's adverts (only those with a valid signature) say
+/// over time. Kept as running counts: the raw frames behind them expire.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdvertStats {
+    /// The node's own clock in its newest advert (Unix seconds).
+    pub sent_at: Option<i64>,
+    /// When that advert was first heard.
+    pub heard_at: Option<i64>,
+    /// `sent_at - heard_at`: how far the node's clock is off (seconds).
+    pub clock_offset: Option<i64>,
+    /// Distinct adverts heard (copies of one advert count once).
+    pub count: i64,
+    /// Average time between them, in seconds.
+    pub interval: Option<i64>,
+    /// Fewest hops any copy took to reach a gateway (0 = heard directly).
+    pub min_hops: Option<i64>,
+    /// Path hash size (bytes) of the node's newest flood advert.
+    pub hash_size: Option<i64>,
+    /// Region scope code of the newest advert, and its configured name.
+    pub region_code: Option<i64>,
+    pub region: Option<String>,
+    #[serde(skip)]
+    frame_id: Option<i64>,
+    /// The newest advert filled all 32 bytes of app data: a long name was
+    /// cut by the sender.
+    pub name_cut: bool,
+    /// Late copies of an advert older than the node's newest one.
+    pub stale: i64,
+    /// New adverts whose clock was behind the previous one.
+    pub clock_backsteps: i64,
+    /// Adverts whose position differed from the one before.
+    pub position_changes: i64,
+}
+
+/// The label and decoding of a FEAT2 value that is a known firmware tag.
+fn firmware_tag(feat2: Option<i64>) -> Option<(String, String)> {
+    let feat2 = u16::try_from(feat2?).ok()?;
+    FirmwareTag::from_feat2(feat2).map(|tag| (tag.label(), tag.explain(feat2)))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6490,6 +7389,8 @@ pub struct PacketRow {
     pub hop_limit: Option<i64>,
     /// Message text for text packets, empty otherwise.
     pub contents: String,
+    /// See [`PacketListEntry::ok_to_mqtt`].
+    pub ok_to_mqtt: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6513,6 +7414,18 @@ pub struct Node {
     pub longitude_i: Option<i64>,
     pub altitude: Option<i64>,
     pub public_key: Option<String>,
+    /// The NodeNum Meshtastic 2.8+ gives this public key (crc32 of it).
+    pub key_num: Option<i64>,
+    /// `2.8` when the NodeNum is crc32(public key), `legacy` when it is not
+    /// (older firmware took it from the MAC), `unknown` without a key.
+    pub id_kind: &'static str,
+    /// Other NodeNums heard with the same public key (left out when none).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub key_twins: Vec<i64>,
+    /// The key is used by NodeNums that are not one node's old and 2.8+
+    /// numbers: copied keys (left out when false).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub key_shared: bool,
     pub updated_at: i64,
     pub source: String,
     pub channel: Option<i64>,
@@ -6524,6 +7437,19 @@ pub struct Node {
     /// this node, and when; relayed copies carry the relay's SF instead.
     pub sf_tier: Option<i64>,
     pub sf_heard_at: Option<i64>,
+    /// The node's OK to MQTT setting, from the last packet it sent that
+    /// carries the flag (NodeInfo replies excepted); left out when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ok_to_mqtt: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ok_to_mqtt_at: Option<i64>,
+    /// How often that setting changed between packets (left out when 0).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ok_to_mqtt_changes: i64,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6580,6 +7506,14 @@ pub struct RawFrame {
     /// Position carried by an advert, in degrees, exactly as sent.
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
+    /// The advert's reserved FEAT1/FEAT2 fields, as sent.
+    pub advert_feat1: Option<i64>,
+    pub advert_feat2: Option<i64>,
+    /// Whether a MeshCore advert's signature checks out.
+    pub advert_signature: Option<bool>,
+    /// Firmware FEAT2 names, and how it decodes ([`JrawNode::firmware`]).
+    pub firmware: Option<String>,
+    pub feat2_decoded: Option<String>,
     /// MeshCore packet identity shared by every copy (hex).
     pub packet_hash: Option<String>,
     /// The node that transmitted this copy, when the frame tells.
@@ -6590,6 +7524,8 @@ pub struct RawFrame {
     pub gateway_count: i64,
     pub best_snr: Option<f64>,
     pub best_rssi: Option<i64>,
+    /// What a Reticulum announce says about its destination.
+    pub announce: Option<ReticulumAnnounce>,
 }
 
 /// The node a MeshCore copy was heard from.
@@ -7083,8 +8019,11 @@ mod tests {
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].sf_tier, None);
 
-        db.apply(with_sf(meshcore_raw(meshcore_advert([0x20, 0x0f], 2, "Rep One")), 0x08))
-            .unwrap();
+        db.apply(with_sf(
+            meshcore_raw(meshcore_advert([0x20, 0x0f], 2, "Rep One")),
+            0x08,
+        ))
+        .unwrap();
         let nodes = db.query_jraw_nodes(Some(1), 10).unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].sf_tier, Some(0x08));
@@ -7094,16 +8033,28 @@ mod tests {
     fn reception_matrix_keeps_the_first_copy_per_receiver() {
         let db = database();
         let reception = |id, snr, source, receiver: &str| {
-            write_reception(with_snr(text_packet(id, 42, 0, "m"), snr), sf(0x0B), source, receiver)
+            write_reception(
+                with_snr(text_packet(id, 42, 0, "m"), snr),
+                sf(0x0B),
+                source,
+                receiver,
+            )
         };
-        db.apply(reception(1, 4.0, DbSource::Physical, "!00000001")).unwrap();
-        db.apply(reception(1, 9.0, DbSource::Physical, "!00000001")).unwrap();
-        db.apply(reception(1, -3.0, DbSource::Mqtt, "!00000002")).unwrap();
-        db.apply(reception(2, 1.0, DbSource::Mqtt, "!00000002")).unwrap();
+        db.apply(reception(1, 4.0, DbSource::Physical, "!00000001"))
+            .unwrap();
+        db.apply(reception(1, 9.0, DbSource::Physical, "!00000001"))
+            .unwrap();
+        db.apply(reception(1, -3.0, DbSource::Mqtt, "!00000002"))
+            .unwrap();
+        db.apply(reception(2, 1.0, DbSource::Mqtt, "!00000002"))
+            .unwrap();
         // Node 42 reporting its own packet: a cell, but not counted as heard.
-        db.apply(reception(2, 0.0, DbSource::Physical, "!0000002a")).unwrap();
+        db.apply(reception(2, 0.0, DbSource::Physical, "!0000002a"))
+            .unwrap();
 
-        let matrix = db.query_reception_matrix(MatrixNetworks::default(), 10).unwrap();
+        let matrix = db
+            .query_reception_matrix(MatrixNetworks::default(), 10)
+            .unwrap();
         assert_eq!(
             matrix.receivers,
             vec![
@@ -7142,7 +8093,9 @@ mod tests {
 
         let json = serde_json::to_value(lora).unwrap();
         assert_eq!(json["rx_sf_tier"], 0x0B);
-        assert!(db.query_reception_matrix(MatrixNetworks::default(), 10).is_ok());
+        assert!(db
+            .query_reception_matrix(MatrixNetworks::default(), 10)
+            .is_ok());
     }
 
     #[test]
@@ -7787,14 +8740,21 @@ mod tests {
         .unwrap();
         // The same identification again from a second receiver: stored,
         // counted once.
-        db.apply(adsb_batch(0x1122_3344, &[(0, -90, "8D4840D6202CC371C32CE0576098")]))
-            .unwrap();
+        db.apply(adsb_batch(
+            0x1122_3344,
+            &[(0, -90, "8D4840D6202CC371C32CE0576098")],
+        ))
+        .unwrap();
         // The same receiver hearing the same bytes again is a new message
         // (aircraft repeat unchanged identification): counted.
-        db.apply(adsb_batch(0x1234_abcd, &[(0, -70, "8D4840D6202CC371C32CE0576098")]))
-            .unwrap();
+        db.apply(adsb_batch(
+            0x1234_abcd,
+            &[(0, -70, "8D4840D6202CC371C32CE0576098")],
+        ))
+        .unwrap();
         // A batch that is not whole entries.
-        let DbWrite::Raw(mut broken) = adsb_batch(0x1234_abcd, &[(0, -70, "8D4840D6202CC371C32CE0576098")])
+        let DbWrite::Raw(mut broken) =
+            adsb_batch(0x1234_abcd, &[(0, -70, "8D4840D6202CC371C32CE0576098")])
         else {
             unreachable!()
         };
@@ -7804,22 +8764,42 @@ mod tests {
         let aircraft = db.query_adsb_aircraft(3600).unwrap();
         let klm = aircraft.iter().find(|a| a.icao == "4840D6").unwrap();
         assert_eq!(klm.callsign.as_deref(), Some("KLM1023"));
-        assert_eq!(klm.messages, 2, "the other receiver's copy is not counted, the repeat is");
+        assert_eq!(
+            klm.messages, 2,
+            "the other receiver's copy is not counted, the repeat is"
+        );
         let other = aircraft.iter().find(|a| a.icao == "40621D").unwrap();
         assert_eq!(other.altitude_ft, Some(38_000));
         assert_eq!(other.position_quality.as_deref(), Some("global"));
         let (lat, lon) = (other.latitude.unwrap(), other.longitude.unwrap());
         assert!((lat - 52.2572).abs() < 0.0001 && (lon - 3.91937).abs() < 0.0001);
-        assert_eq!(other.trail.len(), 2, "receiver-relative fix, then the global one");
-        assert_eq!(aircraft.len(), 2, "bad and non-ADS-B frames make no aircraft");
+        assert_eq!(
+            other.trail.len(),
+            2,
+            "receiver-relative fix, then the global one"
+        );
+        assert_eq!(
+            aircraft.len(),
+            2,
+            "bad and non-ADS-B frames make no aircraft"
+        );
 
         let frames = db.query_adsb_frames(None, 50).unwrap();
         let statuses: Vec<&str> = frames.iter().rev().map(|f| f.status.as_str()).collect();
         assert_eq!(
             statuses,
-            ["ok", "ok", "ok", "crc", "not_adsb", "duplicate", "ok", "bad_batch"]
+            [
+                "ok",
+                "ok",
+                "ok",
+                "crc",
+                "not_adsb",
+                "duplicate",
+                "ok",
+                "bad_batch"
+            ]
         );
-        assert_eq!(frames.iter().rev().next().unwrap().rssi, Some(-70));
+        assert_eq!(frames.iter().next_back().unwrap().rssi, Some(-70));
         assert!(frames.iter().any(|f| f.summary.contains("KLM1023")));
 
         let stats = db.query_adsb_stats().unwrap();
@@ -7857,10 +8837,18 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(db.cleanup_adsb(24, 7).unwrap(), 10, "8 frames + 2 track points");
+        assert_eq!(
+            db.cleanup_adsb(24, 7).unwrap(),
+            10,
+            "8 frames + 2 track points"
+        );
         assert!(db.query_adsb_frames(None, 50).unwrap().is_empty());
         assert_eq!(db.query_adsb_aircraft(7 * 86_400).unwrap().len(), 2);
-        assert_eq!(db.cleanup_adsb(24, 1).unwrap(), 2, "now the aircraft go too");
+        assert_eq!(
+            db.cleanup_adsb(24, 1).unwrap(),
+            2,
+            "now the aircraft go too"
+        );
     }
 
     #[test]
@@ -7943,6 +8931,103 @@ mod tests {
         meshcore_raw(frame)
     }
 
+    fn rns_vector(name: &str) -> Vec<u8> {
+        let text = match name {
+            "lxmf_delivery" => {
+                include_str!("../../muxtastic-core/tests/vectors/rns_lxmf_delivery.hex")
+            }
+            "nomadnet" => include_str!("../../muxtastic-core/tests/vectors/rns_nomadnet.hex"),
+            "nomadnet_badsig" => {
+                include_str!("../../muxtastic-core/tests/vectors/rns_nomadnet_badsig.hex")
+            }
+            other => panic!("no vector {other}"),
+        };
+        let text = text.trim();
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn reticulum_announces_name_their_destinations_only_when_valid() {
+        let db = database();
+        // A signed LXMF delivery announce (msgpack app data, ratchet).
+        db.apply(reticulum_raw(rns_vector("lxmf_delivery"), 5, 1.0))
+            .unwrap();
+        // A forged Nomad Network announce first, then the genuine one.
+        db.apply(reticulum_raw(rns_vector("nomadnet_badsig"), 5, 1.0))
+            .unwrap();
+        let nodes = db.query_jraw_nodes(Some(2), 10).unwrap();
+        let nomad = nodes
+            .iter()
+            .find(|node| node.aspect.is_none())
+            .expect("nomad node");
+        assert_eq!(nomad.name, None, "a forged announce must not name the node");
+        assert_eq!(nomad.public_key, None);
+        assert_eq!(nomad.bad_announces, 1);
+        db.apply(reticulum_raw(rns_vector("nomadnet"), 5, 1.0))
+            .unwrap();
+
+        let check = |db: &Database| {
+            let nodes = db.query_jraw_nodes(Some(2), 10).unwrap();
+            assert_eq!(nodes.len(), 2);
+            let lxmf = nodes
+                .iter()
+                .find(|node| node.aspect.as_deref() == Some("lxmf.delivery"))
+                .expect("lxmf node");
+            assert_eq!(lxmf.name.as_deref(), Some("Test Peer"));
+            assert_eq!(lxmf.app, Some("LXMF delivery"));
+            assert_eq!(lxmf.bad_announces, 0);
+            let nomad = nodes
+                .iter()
+                .find(|node| node.aspect.as_deref() == Some("nomadnetwork.node"))
+                .expect("nomad node");
+            assert_eq!(nomad.name.as_deref(), Some("Test Node"));
+            assert_eq!(nomad.app, Some("Nomad Network node"));
+            assert_eq!(nomad.bad_announces, 1);
+            assert_eq!(nomad.frames, 2);
+        };
+        check(&db);
+
+        let frames = db.query_raw_frames(Some(2), 10).unwrap();
+        let bad = frames
+            .iter()
+            .find(|frame| frame.announce.as_ref().is_some_and(|a| !a.signature_valid))
+            .expect("forged frame stays listed");
+        // Its own (tampered) name is still shown on the frame, flagged.
+        assert_eq!(bad.node_name.as_deref(), Some("Test Nodd"));
+        let lxmf = frames
+            .iter()
+            .find(|frame| frame.node_name.as_deref() == Some("Test Peer"))
+            .expect("lxmf frame");
+        let announce = lxmf.announce.as_ref().unwrap();
+        assert_eq!(announce.app, Some("LXMF delivery"));
+        assert_eq!(announce.emitted_at, 1_765_000_000);
+
+        // Rows written by an older build: no LXMF name, no aspect, no count.
+        // Version 20 replays the stored announces and restores them.
+        {
+            let connection = db.conn.lock().unwrap();
+            connection
+                .execute_batch(
+                    "UPDATE jraw_nodes SET name = NULL, aspect = NULL, bad_announces = 0;
+                     UPDATE raw_frames SET node_name = NULL;",
+                )
+                .unwrap();
+            migrate_v20(&connection).unwrap();
+            let named: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM raw_frames WHERE kind = 2 AND node_name IS NOT NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(named, 3);
+        }
+        check(&db);
+    }
+
     #[test]
     fn matrix_networks_parse_lists() {
         let all = MatrixNetworks::parse("meshtastic, meshcore,reticulum");
@@ -7968,7 +9053,8 @@ mod tests {
         db.apply(meshcore_raw(meshcore_advert([0x20, 0x0f], 2, "Rep One")))
             .unwrap();
         db.apply(meshcore_public_text(&[], "Ana: hola")).unwrap();
-        db.apply(meshcore_public_text(&[0x20], "Ana: hola")).unwrap();
+        db.apply(meshcore_public_text(&[0x20], "Ana: hola"))
+            .unwrap();
         // A Reticulum packet heard directly by one gateway and after a
         // transport hop by another.
         let mut direct = vec![0x00, 0];
@@ -7996,7 +9082,11 @@ mod tests {
         let cell = &text.cells[0];
         assert_eq!(cell.receiver, "!11223344");
         assert_eq!(cell.copies, 2);
-        assert_eq!(cell.hops, Some(0), "the first copy came straight from the sender");
+        assert_eq!(
+            cell.hops,
+            Some(0),
+            "the first copy came straight from the sender"
+        );
         assert_eq!(cell.diagnostics.rx_sf_tier, Some(0x1A));
         let advert = meshcore
             .packets
@@ -8020,7 +9110,10 @@ mod tests {
         let packet = &reticulum.packets[0];
         assert_eq!(packet.network, "reticulum");
         assert_eq!(packet.type_label.as_deref(), Some("DATA"));
-        assert_eq!(packet.destination.as_deref(), Some("abababababababababababababababab"));
+        assert_eq!(
+            packet.destination.as_deref(),
+            Some("abababababababababababababababab")
+        );
         let hops: Vec<(String, Option<i64>, Option<f64>)> = packet
             .cells
             .iter()
@@ -8110,7 +9203,8 @@ mod tests {
 
         db.apply(meshcore_raw(meshcore_advert([0x20, 0x0f], 2, "Rep One")))
             .unwrap();
-        db.apply(meshcore_public_text(&[0x20], "Ana: hola")).unwrap();
+        db.apply(meshcore_public_text(&[0x20], "Ana: hola"))
+            .unwrap();
         let mc = db.query_hourly_breakdown(1).unwrap();
         assert_eq!(mc.unit, "frames");
         let keys: Vec<&str> = mc.charts.iter().map(|chart| chart.key).collect();
@@ -8165,15 +9259,23 @@ mod tests {
     #[test]
     fn breakdown_counts_only_inside_the_window() {
         let db = database();
-        db.apply(write_reception(text_packet(1, 42, 0, "m"), None, DbSource::Physical, "!00000001"))
-            .unwrap();
+        db.apply(write_reception(
+            text_packet(1, 42, 0, "m"),
+            None,
+            DbSource::Physical,
+            "!00000001",
+        ))
+        .unwrap();
         let now = now_unix();
         let current = db
             .query_breakdown(0, BreakdownWindow::new(3_600, now, 60, 0))
             .unwrap();
         assert_eq!(current.step, 60);
         assert_eq!(current.totals.iter().sum::<i64>(), 1);
-        assert_eq!(*current.totals.last().unwrap() + current.totals[current.totals.len() - 2], 1);
+        assert_eq!(
+            *current.totals.last().unwrap() + current.totals[current.totals.len() - 2],
+            1
+        );
         // A zoomed-in window that ended an hour ago sees nothing.
         let earlier = db
             .query_breakdown(0, BreakdownWindow::new(3_600, now - 7_200, 60, 0))
@@ -8183,18 +9285,513 @@ mod tests {
     }
 
     /// A flood advert: public key, timestamp, signature, then app data.
-    fn meshcore_advert(key_prefix: [u8; 2], node_type: u8, name: &str) -> Vec<u8> {
-        let mut frame = vec![(4 << 2) | 1, 0x00];
-        let mut key = [0x55u8; 32];
-        key[..2].copy_from_slice(&key_prefix);
+    /// A signing key whose public key starts with `prefix`, so tests can
+    /// pick the one-byte path hash a node has. Seeds found by searching
+    /// `[i as u32 LE, 0, ...]` for each prefix.
+    fn advert_signer(prefix: [u8; 2]) -> ed25519_dalek::SigningKey {
+        let index: u32 = match prefix {
+            [0x20, 0x0b] => 20_387,
+            [0x20, 0x0f] => 81_997,
+            [0x20, 0xaa] => 26_846,
+            [0x30, 0x0a] => 35_632,
+            [0x30, 0x01] => 57_524,
+            other => panic!("no test seed for key prefix {other:02x?}"),
+        };
+        let mut seed = [0u8; 32];
+        seed[..4].copy_from_slice(&index.to_le_bytes());
+        let signer = ed25519_dalek::SigningKey::from_bytes(&seed);
+        assert_eq!(signer.verifying_key().to_bytes()[..2], prefix);
+        signer
+    }
+
+    /// A MeshCore ADVERT signed like the firmware signs one:
+    /// `header, path length, path, key, timestamp, signature, app data`.
+    fn signed_advert(
+        key_prefix: [u8; 2],
+        header: u8,
+        path: &[u8],
+        timestamp: u32,
+        app_data: &[u8],
+    ) -> Vec<u8> {
+        use ed25519_dalek::Signer;
+        let signer = advert_signer(key_prefix);
+        let key = signer.verifying_key().to_bytes();
+        let mut message = key.to_vec();
+        message.extend_from_slice(&timestamp.to_le_bytes());
+        message.extend_from_slice(app_data);
+        let mut frame = vec![header, path.len() as u8];
+        frame.extend_from_slice(path);
         frame.extend_from_slice(&key);
-        frame.extend_from_slice(&1_700_000_000u32.to_le_bytes());
-        frame.extend_from_slice(&[0u8; 64]);
-        frame.push(0x80 | 0x10 | node_type);
-        frame.extend_from_slice(&40_500_000i32.to_le_bytes());
-        frame.extend_from_slice(&(-3_700_000i32).to_le_bytes());
-        frame.extend_from_slice(name.as_bytes());
+        frame.extend_from_slice(&timestamp.to_le_bytes());
+        frame.extend_from_slice(&signer.sign(&message).to_bytes());
+        frame.extend_from_slice(app_data);
         frame
+    }
+
+    /// A flood advert with a position and a name.
+    fn meshcore_advert(key_prefix: [u8; 2], node_type: u8, name: &str) -> Vec<u8> {
+        let mut app = vec![0x80 | 0x10 | node_type];
+        app.extend_from_slice(&40_500_000i32.to_le_bytes());
+        app.extend_from_slice(&(-3_700_000i32).to_le_bytes());
+        app.extend_from_slice(name.as_bytes());
+        signed_advert(key_prefix, (4 << 2) | 1, &[], 1_700_000_000, &app)
+    }
+
+    /// A repeater's flood advert sent at `timestamp` with FEAT1 and/or
+    /// FEAT2 before the name.
+    fn featured_advert(
+        key_prefix: [u8; 2],
+        timestamp: u32,
+        feat1: Option<u16>,
+        feat2: Option<u16>,
+        name: &str,
+    ) -> Vec<u8> {
+        let mut app = vec![0x80 | 2];
+        for (flag, value) in [(0x20, feat1), (0x40, feat2)] {
+            if let Some(value) = value {
+                app[0] |= flag;
+                app.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        app.extend_from_slice(name.as_bytes());
+        signed_advert(key_prefix, (4 << 2) | 1, &[], timestamp, &app)
+    }
+
+    #[test]
+    fn meshtastic_nodes_tell_2_8_node_ids_from_legacy_ones() {
+        use muxtastic_core::util::crc32;
+        let (db, _rx) = Database::open(":memory:").unwrap();
+        let key = |byte: u8| [byte; 32];
+        let derived = |byte: u8| i64::from(crc32(&key(byte)));
+        {
+            let connection = db.conn.lock().unwrap();
+            let mut insert = connection
+                .prepare("INSERT INTO nodes (num, public_key, last_heard, updated_at) VALUES (?1, ?2, 1, 1)")
+                .unwrap();
+            // A 2.8+ node, a legacy one, and one without a key.
+            insert
+                .execute(params![derived(1), key(1).to_vec()])
+                .unwrap();
+            insert
+                .execute(params![0x1111_1111i64, key(2).to_vec()])
+                .unwrap();
+            insert
+                .execute(params![0x2222_2222i64, None::<Vec<u8>>])
+                .unwrap();
+            // Upgraded to 2.8: its old MAC number and the crc32 one.
+            insert
+                .execute(params![0x3333_3333i64, key(3).to_vec()])
+                .unwrap();
+            insert
+                .execute(params![derived(3), key(3).to_vec()])
+                .unwrap();
+            // One key copied onto three legacy nodes.
+            for num in [0x4444_0001i64, 0x4444_0002, 0x4444_0003] {
+                insert.execute(params![num, key(4).to_vec()]).unwrap();
+            }
+        }
+        let nodes = db.query_nodes().unwrap();
+        let get = |num: i64| nodes.iter().find(|node| node.num == num).unwrap();
+
+        let modern = get(derived(1));
+        assert_eq!((modern.id_kind, modern.key_num), ("2.8", Some(derived(1))));
+        assert!(modern.key_twins.is_empty() && !modern.key_shared);
+        let legacy = get(0x1111_1111);
+        assert_eq!(
+            (legacy.id_kind, legacy.key_num),
+            ("legacy", Some(derived(2)))
+        );
+        assert_eq!(get(0x2222_2222).id_kind, "unknown");
+
+        // The upgrade links both numbers and is not a shared key.
+        let (old, new) = (get(0x3333_3333), get(derived(3)));
+        assert_eq!((old.id_kind, new.id_kind), ("legacy", "2.8"));
+        assert_eq!(old.key_twins, [derived(3)]);
+        assert_eq!(new.key_twins, [0x3333_3333]);
+        assert!(!old.key_shared && !new.key_shared);
+
+        // The copied key is flagged on every node that uses it.
+        let copied = get(0x4444_0002);
+        assert!(copied.key_shared);
+        assert_eq!(copied.key_twins.len(), 2);
+
+        // The single-node query links the same way.
+        let single = db.query_node(0x3333_3333).unwrap().unwrap();
+        assert_eq!(single.key_twins, [derived(3)]);
+        assert!(!single.key_shared);
+        assert!(db.query_node(0x4444_0001).unwrap().unwrap().key_shared);
+    }
+
+    #[test]
+    fn ok_to_mqtt_is_kept_per_packet_and_per_node() {
+        const NODE: u32 = 0x0A0A_0001;
+        let (db, _rx) = Database::open(":memory:").unwrap();
+        let frame = |id: u32, port: pb::PortNum, bitfield: Option<u32>, request_id: u32| {
+            let data = pb::Data {
+                portnum: port as i32,
+                payload: vec![1],
+                bitfield,
+                request_id,
+                ..Default::default()
+            };
+            pb::FromRadio {
+                id: 0,
+                payload_variant: Some(from_radio::PayloadVariant::Packet(pb::MeshPacket {
+                    id,
+                    from: NODE,
+                    to: 0xFFFF_FFFF,
+                    transport_mechanism: pb::mesh_packet::TransportMechanism::TransportLora as i32,
+                    payload_variant: Some(pb::mesh_packet::PayloadVariant::Decoded(data)),
+                    ..Default::default()
+                })),
+            }
+        };
+        let encrypted = |id: u32| {
+            let mut frame = frame(id, pb::PortNum::UnknownApp, None, 0);
+            if let Some(from_radio::PayloadVariant::Packet(packet)) = &mut frame.payload_variant {
+                packet.channel = 8;
+                packet.payload_variant =
+                    Some(pb::mesh_packet::PayloadVariant::Encrypted(vec![9, 8, 7, 6]));
+            }
+            frame
+        };
+        let node_state = |db: &Database| {
+            let node = db.query_node(NODE as i64).unwrap().unwrap();
+            (node.ok_to_mqtt, node.ok_to_mqtt_at, node.ok_to_mqtt_changes)
+        };
+        {
+            let connection = db.conn.lock().unwrap();
+            connection
+                .execute(
+                    "INSERT INTO nodes (num, last_heard, updated_at) VALUES (?1, 1, 1)",
+                    params![NODE as i64],
+                )
+                .unwrap();
+            // Heard through another node, or handed over by the sender itself.
+            let hear_from = |frame: pb::FromRadio, source: DbSource, receiver: &str, now: i64| {
+                apply_frame(
+                    &connection,
+                    &frame,
+                    None,
+                    source,
+                    Some(receiver),
+                    None,
+                    &[],
+                    now,
+                )
+                .unwrap();
+            };
+            let hear = |frame: pb::FromRadio, source: DbSource, now: i64| {
+                hear_from(frame, source, "!0b0b0001", now);
+            };
+            let node_now = || {
+                connection
+                    .query_row(
+                        "SELECT ok_to_mqtt, ok_to_mqtt_at, ok_to_mqtt_changes FROM nodes
+                         WHERE num = ?1",
+                        params![NODE as i64],
+                        |row| {
+                            Ok((
+                                row.get::<_, Option<i64>>(0)?,
+                                row.get::<_, Option<i64>>(1)?,
+                                row.get::<_, i64>(2)?,
+                            ))
+                        },
+                    )
+                    .unwrap()
+            };
+            use pb::PortNum::*;
+            hear(frame(1, PositionApp, Some(1), 0), DbSource::Physical, 10);
+            // No bitfield: the packet says "unset", the node keeps its setting.
+            hear(frame(2, TelemetryApp, None, 0), DbSource::Physical, 20);
+            // A NodeInfo reply may come from a 2.8 relay's cache, with the
+            // relay's setting: kept on the packet, not on the node.
+            hear(frame(3, NodeinfoApp, Some(0), 99), DbSource::Physical, 30);
+            assert_eq!(node_now(), (Some(1), Some(10), 0));
+            hear(frame(4, TextMessageApp, Some(0b10), 0), DbSource::Mqtt, 40);
+            assert_eq!(node_now(), (Some(0), Some(40), 1));
+            // An older packet arriving late does not overwrite a newer one.
+            hear(frame(5, PositionApp, Some(1), 0), DbSource::Physical, 35);
+            assert_eq!(node_now(), (Some(0), Some(40), 1));
+            hear(encrypted(6), DbSource::Physical, 45);
+            // What an app hands its node carries no flag yet.
+            hear(frame(7, TextMessageApp, None, 0), DbSource::Client, 46);
+            // First heard encrypted, then decoded through another gateway.
+            hear(encrypted(8), DbSource::Physical, 50);
+            hear_from(
+                frame(8, PositionApp, Some(1), 0),
+                DbSource::Mqtt,
+                "!0c0c0001",
+                51,
+            );
+            // A node hands its app its own telemetry before adding the
+            // bitfield: no flag there means unknown, not "unset".
+            hear_from(
+                frame(9, TelemetryApp, None, 0),
+                DbSource::Physical,
+                "!0a0a0001",
+                52,
+            );
+        }
+        let expect = [
+            (1, Some("yes")),
+            (2, Some("unset")),
+            (3, Some("no")),
+            (4, Some("no")),
+            (5, Some("yes")),
+            (6, None),
+            (7, None),
+            (8, Some("yes")),
+            (9, None),
+        ];
+        let check = |db: &Database| {
+            let packets = db.query_node_packets(NODE as i64, 50).unwrap();
+            for (id, flag) in expect {
+                let packet = packets.iter().find(|p| p.packet_id == id).unwrap();
+                assert_eq!(packet.ok_to_mqtt, flag, "packet {id}");
+            }
+            // yes at 10 → no at 40 → yes at 51.
+            assert_eq!(node_state(db), (Some(true), Some(51), 2));
+        };
+        check(&db);
+
+        let filtered = |value: &str| {
+            let mut ids: Vec<i64> = db
+                .query_packets(&PacketFilter {
+                    ok_to_mqtt: Some(value.into()),
+                    limit: 50,
+                    ..Default::default()
+                })
+                .unwrap()
+                .iter()
+                .map(|packet| packet.packet_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(filtered("yes"), [1, 5, 8]);
+        assert_eq!(filtered("no"), [3, 4]);
+        assert_eq!(filtered("unset"), [2]);
+        assert_eq!(filtered("unknown"), [6, 7, 9]);
+
+        // Schema v24 reads the same back from the stored raw frames.
+        {
+            let connection = db.conn.lock().unwrap();
+            connection
+                .execute_batch(
+                    "UPDATE packets SET ok_to_mqtt = NULL;
+                     UPDATE nodes SET ok_to_mqtt = NULL, ok_to_mqtt_at = NULL,
+                                      ok_to_mqtt_changes = 0;",
+                )
+                .unwrap();
+            migrate_v24(&connection).unwrap();
+        }
+        check(&db);
+    }
+
+    #[test]
+    fn meshcore_adverts_are_checked_and_followed_over_time() {
+        let (db, _rx) = Database::open(":memory:").unwrap();
+        // Received at `heard`, as the gateway hands it over.
+        let hear = |frame: Vec<u8>, heard: i64| {
+            let DbWrite::Raw(raw) = meshcore_raw(frame) else {
+                unreachable!()
+            };
+            apply_raw(&db.conn.lock().unwrap(), &raw, heard).unwrap();
+        };
+        let node = || {
+            db.query_jraw_nodes(Some(1), 10)
+                .unwrap()
+                .into_iter()
+                .find(|node| node.node_hash.starts_with("300a"))
+                .expect("node row")
+        };
+        let app = |lat: i32, name: &str| {
+            let mut app = vec![0x80 | 0x10 | 2];
+            app.extend_from_slice(&lat.to_le_bytes());
+            app.extend_from_slice(&(-3_700_000i32).to_le_bytes());
+            app.extend_from_slice(name.as_bytes());
+            app
+        };
+        let flood = (4 << 2) | 1;
+        // The 3-byte hash mode: path length byte 0b10 << 6 plus the count.
+        let three_byte = |hops: u8| (0x80 | hops, vec![0xab; 3 * hops as usize]);
+
+        // First advert: 2 hops, 3-byte hashes, the node's clock 90 s ahead.
+        let (len, path) = three_byte(2);
+        let mut first = signed_advert(
+            [0x30, 0x0a],
+            flood,
+            &[],
+            1_000_000_090,
+            &app(40_500_000, "Mover"),
+        );
+        first.splice(1..2, std::iter::once(len).chain(path));
+        hear(first.clone(), 1_000_000_000);
+        let seen = node();
+        assert_eq!(seen.name.as_deref(), Some("Mover"));
+        let advert = seen.advert.unwrap();
+        assert_eq!(
+            (advert.count, advert.min_hops, advert.hash_size),
+            (1, Some(2), Some(3))
+        );
+        assert_eq!(advert.clock_offset, Some(90));
+        assert!(!advert.name_cut);
+
+        // The same advert again, straight from the node: a copy. It lowers
+        // the closest hops but is not a new advert.
+        hear(
+            signed_advert(
+                [0x30, 0x0a],
+                flood,
+                &[],
+                1_000_000_090,
+                &app(40_500_000, "Mover"),
+            ),
+            1_000_000_005,
+        );
+        let advert = node().advert.unwrap();
+        assert_eq!((advert.count, advert.min_hops), (1, Some(0)));
+
+        // A forged advert under its key: counted, changes nothing.
+        let mut forged = signed_advert(
+            [0x30, 0x0a],
+            flood,
+            &[],
+            1_000_003_690,
+            &app(41_000_000, "Evil"),
+        );
+        *forged.last_mut().unwrap() ^= 0x20;
+        hear(forged, 1_000_003_600);
+        let after_forgery = node();
+        assert_eq!(after_forgery.name.as_deref(), Some("Mover"));
+        assert_eq!(after_forgery.bad_announces, 1);
+        assert_eq!(after_forgery.advert.unwrap().count, 1);
+
+        // An hour later it has moved, and its name fills the 32 bytes.
+        let long = "Mover with a long name!"; // 9 + 23 = 32 bytes of app data
+        hear(
+            signed_advert(
+                [0x30, 0x0a],
+                flood,
+                &[],
+                1_000_003_690,
+                &app(40_600_000, long),
+            ),
+            1_000_003_600,
+        );
+        let moved = node();
+        assert_eq!(moved.latitude, Some(40.6));
+        let advert = moved.advert.unwrap();
+        assert_eq!((advert.count, advert.position_changes), (2, 1));
+        assert_eq!(advert.interval, Some(3_600));
+        assert!(advert.name_cut);
+        // That flood's path length byte is 0x00: back to 1-byte hashes.
+        assert_eq!(advert.hash_size, Some(1));
+
+        // A late copy of the first advert: stale, and it changes nothing.
+        hear(first, 1_000_004_000);
+        let stale = node();
+        assert_eq!(stale.latitude, Some(40.6));
+        assert_eq!(stale.advert.as_ref().unwrap().stale, 1);
+        assert_eq!(stale.advert.unwrap().count, 2);
+
+        // Its clock jumps back a day: a new advert all the same.
+        hear(
+            signed_advert(
+                [0x30, 0x0a],
+                (4 << 2) | 2,
+                &[],
+                900_000_000,
+                &app(40_600_000, "Mover"),
+            ),
+            1_000_007_200,
+        );
+        let reset = node();
+        assert_eq!(reset.name.as_deref(), Some("Mover"));
+        let advert = reset.advert.unwrap();
+        assert_eq!((advert.count, advert.clock_backsteps), (3, 1));
+        assert_eq!(advert.clock_offset, Some(900_000_000 - 1_000_007_200));
+        // A zero-hop advert says nothing about the hash size: it stays.
+        assert_eq!(advert.hash_size, Some(1));
+    }
+
+    #[test]
+    fn meshcore_nodes_show_feature_fields_and_firmware_tags() {
+        let (db, _rx) = Database::open(":memory:").unwrap();
+        let node = |db: &Database| {
+            db.query_jraw_nodes(Some(1), 10)
+                .unwrap()
+                .into_iter()
+                .find(|node| node.name.as_deref() == Some("Tag Rep"))
+                .expect("node row")
+        };
+        let sent = std::cell::Cell::new(1_765_000_000u32);
+        let advert = |feat1, feat2| {
+            sent.set(sent.get() + 3600);
+            meshcore_raw(featured_advert(
+                [0x30, 0x01],
+                sent.get(),
+                feat1,
+                feat2,
+                "Tag Rep",
+            ))
+        };
+
+        db.apply(advert(None, Some(0x995A))).unwrap();
+        let zeph = node(&db);
+        assert_eq!((zeph.advert_feat1, zeph.advert_feat2), (None, Some(0x995A)));
+        assert_eq!(zeph.firmware.as_deref(), Some("ZephCore 1.19.1"));
+        assert_eq!(
+            zeph.feat2_decoded.as_deref(),
+            Some("'Z' · 0x99 = minor 19, patch 1")
+        );
+        assert_eq!(zeph.node_type, Some(2));
+
+        // Frame details show the fields as sent and what FEAT2 names.
+        let frames = db.query_raw_frames(Some(1), 10).unwrap();
+        assert_eq!(frames[0].advert_feat1, None);
+        assert_eq!(frames[0].advert_feat2, Some(0x995A));
+        assert_eq!(frames[0].firmware.as_deref(), Some("ZephCore 1.19.1"));
+
+        // The same node reflashed: OxiMesh, then Nexus.
+        db.apply(advert(None, Some(0x104F))).unwrap();
+        assert_eq!(node(&db).firmware.as_deref(), Some("OxiMesh 0.2.0"));
+        db.apply(advert(None, Some(0x1A4A))).unwrap();
+        let nexus = node(&db);
+        assert_eq!(nexus.firmware.as_deref(), Some("Nexus build 302"));
+        assert_eq!(
+            nexus.feat2_decoded.as_deref(),
+            Some("'J' · 0x1A = upstream patch 3, Nexus release 2")
+        );
+
+        // Stock MeshCore: no feature fields, nothing named.
+        db.apply(advert(None, None)).unwrap();
+        let stock = node(&db);
+        assert_eq!((stock.advert_feat2, stock.firmware), (None, None));
+
+        // Unknown values are kept as sent but name nothing.
+        db.apply(advert(Some(0xBEEF), Some(0x1234))).unwrap();
+        let other = node(&db);
+        assert_eq!(
+            (other.advert_feat1, other.advert_feat2),
+            (Some(0xBEEF), Some(0x1234))
+        );
+        assert_eq!((other.firmware, other.feat2_decoded), (None, None));
+
+        // Rows written by an older build: version 23 replays the adverts.
+        db.apply(advert(Some(0x0001), Some(0x9F5A))).unwrap();
+        {
+            let connection = db.conn.lock().unwrap();
+            connection
+                .execute_batch("UPDATE jraw_nodes SET advert_feat1 = NULL, advert_feat2 = NULL;")
+                .unwrap();
+            migrate_v23(&connection).unwrap();
+        }
+        let replayed = node(&db);
+        assert_eq!(replayed.advert_feat1, Some(0x0001));
+        assert_eq!(replayed.advert_feat2, Some(0x9F5A));
+        assert_eq!(replayed.firmware.as_deref(), Some("ZephCore 1.19.7+"));
     }
 
     #[test]
@@ -8299,7 +9896,13 @@ mod tests {
             });
             assert_eq!(found.len(), expected, "region {region}");
         }
-        for (search, expected) in [("HOLA", 1), ("rep one", 3), ("rep two", 2), ("jc:#test", 1), ("nothing", 0)] {
+        for (search, expected) in [
+            ("HOLA", 1),
+            ("rep one", 3),
+            ("rep two", 2),
+            ("jc:#test", 1),
+            ("nothing", 0),
+        ] {
             let found = filtered(RawFilter {
                 search: Some(search.to_owned()),
                 ..RawFilter::default()
@@ -8362,8 +9965,7 @@ mod tests {
         db.apply(meshcore_raw(request)).unwrap();
         let mut response = vec![(11 << 2) | 2, 0x00, 0x92, 20];
         response.extend_from_slice(&9u32.to_le_bytes());
-        let mut rep_one = [0x55u8; 32];
-        rep_one[..2].copy_from_slice(&[0x20, 0x0f]);
+        let rep_one = advert_signer([0x20, 0x0f]).verifying_key().to_bytes();
         response.extend_from_slice(&rep_one);
         db.apply(meshcore_raw(response)).unwrap();
         let mut trace = vec![(9 << 2) | 2, 0x01, 48];
@@ -8452,7 +10054,10 @@ mod tests {
         // Traces: the discovery round and the trace.
         let traces = db.query_meshcore_traces(10).unwrap();
         assert_eq!(traces.len(), 2);
-        let round = traces.iter().find(|entry| entry.kind == "discover").unwrap();
+        let round = traces
+            .iter()
+            .find(|entry| entry.kind == "discover")
+            .unwrap();
         assert_eq!(round.requests.len(), 1);
         assert_eq!(round.responses.len(), 1);
         assert_eq!(round.responses[0].node.as_ref().unwrap().names, ["Rep One"]);
@@ -8467,7 +10072,10 @@ mod tests {
             rx_coding_rate: Some(1),
             rx_sf_tier: Some(0x1A),
         };
-        assert!(message.receptions.iter().all(|copy| copy.diagnostics == expected));
+        assert!(message
+            .receptions
+            .iter()
+            .all(|copy| copy.diagnostics == expected));
         assert!(meshcore[0]
             .meshcore_receptions
             .iter()
@@ -8502,10 +10110,21 @@ mod tests {
         assert_eq!(db.query_meshcore_gateways().unwrap(), ["!11223344"]);
 
         let stats = db.query_jraw_stats(1).unwrap();
-        let packets = stats.cards.iter().find(|card| card.label == "Packets").unwrap();
+        let packets = stats
+            .cards
+            .iter()
+            .find(|card| card.label == "Packets")
+            .unwrap();
         assert_eq!(packets.value, 6.0);
-        let regions = stats.tables.iter().find(|table| table.title == "Regions").unwrap();
-        assert!(regions.rows.iter().any(|row| row.label == "#es" && row.count == 1));
+        let regions = stats
+            .tables
+            .iter()
+            .find(|table| table.title == "Regions")
+            .unwrap();
+        assert!(regions
+            .rows
+            .iter()
+            .any(|row| row.label == "#es" && row.count == 1));
     }
 
     #[test]
@@ -8528,12 +10147,19 @@ mod tests {
             .unwrap();
         db.apply(group(MeshCoreChannel::public(), &[0x20, 0x30], "Ana: hola"))
             .unwrap();
-        db.apply(group(MeshCoreChannel::hashtag("#test"), &[], "Bo: probando"))
-            .unwrap();
+        db.apply(group(
+            MeshCoreChannel::hashtag("#test"),
+            &[],
+            "Bo: probando",
+        ))
+        .unwrap();
         db.apply(group(MeshCoreChannel::hashtag("#secret"), &[], "X: hidden"))
             .unwrap();
-        db.apply(write(text_packet(7, 42, 0, "meshtastic"), DbSource::Physical))
-            .unwrap();
+        db.apply(write(
+            text_packet(7, 42, 0, "meshtastic"),
+            DbSource::Physical,
+        ))
+        .unwrap();
 
         let all = db.query_messages(None, 10).unwrap();
         assert_eq!(all.len(), 3);
@@ -8555,7 +10181,10 @@ mod tests {
         let test = db.query_messages(Some("JC:#test"), 10).unwrap();
         assert_eq!(test.len(), 1);
         assert_eq!(test[0].sender, "Bo");
-        assert!(db.query_messages(Some("JC:#secret"), 10).unwrap().is_empty());
+        assert!(db
+            .query_messages(Some("JC:#secret"), 10)
+            .unwrap()
+            .is_empty());
 
         // A Meshtastic copy of Ana's message bridged onto a JC:Public channel
         // replaces the decrypted one instead of doubling it.
@@ -8581,7 +10210,11 @@ mod tests {
         assert!(channels.iter().any(|channel| channel.key == "JC:#test"));
 
         let stats = db.query_jraw_stats(1).unwrap();
-        let frames = stats.cards.iter().find(|card| card.label == "Frames").unwrap();
+        let frames = stats
+            .cards
+            .iter()
+            .find(|card| card.label == "Frames")
+            .unwrap();
         assert_eq!(frames.value, 4.0);
         let table = |title: &str| {
             stats
@@ -8613,10 +10246,13 @@ mod tests {
     #[test]
     fn records_jraw_nodes_from_adverts() {
         let db = database();
-        let mut advert = vec![(4 << 2) | 2, 0x02, 0x11, 0x22];
-        advert.extend_from_slice(&[0u8; 100]);
-        advert.push(0x80);
-        advert.extend_from_slice(b"Node");
+        let advert = signed_advert(
+            [0x20, 0x0b],
+            (4 << 2) | 2,
+            &[0x11, 0x22],
+            1_700_000_000,
+            b"\x80Node",
+        );
         let raw = |kind, frame| {
             DbWrite::Raw(Box::new(RawTunnelFrame {
                 kind,
@@ -8646,6 +10282,10 @@ mod tests {
         announce.extend_from_slice(&[0x44; 64]);
         announce.extend_from_slice(b"Reticulum Node");
         db.apply(raw(RawTunnelKind::RNode, announce)).unwrap();
+        // That announce's signature is made up: it is counted, not trusted.
+        // A genuine one names its node.
+        db.apply(raw(RawTunnelKind::RNode, rns_vector("nomadnet")))
+            .unwrap();
 
         assert!(meshcore_position_is_unset(&db));
         let meshcore = db.query_jraw_nodes(Some(1), 10).unwrap();
@@ -8655,9 +10295,19 @@ mod tests {
         assert_eq!(meshcore[0].gateway_id, "!11223344");
 
         let reticulum = db.query_jraw_nodes(Some(2), 10).unwrap();
-        assert_eq!(reticulum.len(), 1);
-        assert_eq!(reticulum[0].name.as_deref(), Some("Reticulum Node"));
-        assert_eq!(reticulum[0].node_hash, "abababababababababababababababab");
+        assert_eq!(reticulum.len(), 2);
+        let forged = reticulum
+            .iter()
+            .find(|node| node.node_hash == "abababababababababababababababab")
+            .expect("forged announce node");
+        assert_eq!(forged.name, None);
+        assert_eq!(forged.bad_announces, 1);
+        let genuine = reticulum
+            .iter()
+            .find(|node| node.node_hash == "8e484af42dd1c865a87fb2d16a5d8e63")
+            .expect("genuine announce node");
+        assert_eq!(genuine.name.as_deref(), Some("Test Node"));
+        assert_eq!(genuine.bad_announces, 0);
     }
 
     #[test]
@@ -8746,7 +10396,7 @@ PRAGMA user_version = 1;
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 19);
+        assert_eq!(version, 26);
         let packets: i64 = connection
             .query_row("SELECT COUNT(*) FROM packets", [], |row| row.get(0))
             .unwrap();
@@ -8997,6 +10647,388 @@ PRAGMA user_version = 1;
         let connection = db.conn.lock().unwrap();
         let rows: i64 = connection
             .query_row("SELECT COUNT(*) FROM channels", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn favorites_follow_each_sources_node_db_and_app_changes() {
+        let db = database();
+        let (source, x, y, z) = (
+            0x0a0a_0001_u32,
+            0x0b0b_0001_u32,
+            0x0b0b_0002_u32,
+            0x0b0b_0003_u32,
+        );
+        let receiver = format!("!{source:08x}");
+        let now = now_unix();
+        let apply = |variant: from_radio::PayloadVariant,
+                     source_kind: DbSource,
+                     receiver: Option<&str>,
+                     at: i64| {
+            let connection = db.conn.lock().unwrap();
+            apply_write(
+                &connection,
+                DbWrite::Frame {
+                    frame: Box::new(pb::FromRadio {
+                        id: 0,
+                        payload_variant: Some(variant),
+                    }),
+                    diagnostics: None,
+                    source: source_kind,
+                    receiver: receiver.map(str::to_owned),
+                    channel_name: None,
+                },
+                &[],
+                at,
+            )
+            .unwrap();
+        };
+        let node_info = |num: u32, favorite: bool| {
+            from_radio::PayloadVariant::NodeInfo(pb::NodeInfo {
+                num,
+                is_favorite: favorite,
+                ..Default::default()
+            })
+        };
+        let admin = |variant: pb::admin_message::PayloadVariant| {
+            from_radio::PayloadVariant::Packet(pb::MeshPacket {
+                id: 77,
+                from: source,
+                to: source,
+                payload_variant: Some(pb::mesh_packet::PayloadVariant::Decoded(pb::Data {
+                    portnum: pb::PortNum::AdminApp as i32,
+                    payload: pb::AdminMessage {
+                        payload_variant: Some(variant),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+        };
+        {
+            let connection = db.conn.lock().unwrap();
+            for num in [x, y, z] {
+                connection
+                    .execute(
+                        "INSERT INTO telemetry (received_at, node_num, kind, source, metrics) VALUES (?1, ?2, 'device', 'mqtt', '{}')",
+                        params![now, i64::from(num)],
+                    )
+                    .unwrap();
+            }
+        }
+        let favorites = || {
+            let mut out: Vec<(u32, Vec<String>)> = db
+                .query_telemetry_latest(3_600)
+                .unwrap()
+                .into_iter()
+                .filter(|node| !node.favorite_of.is_empty())
+                .map(|node| (node.node_num, node.favorite_of))
+                .collect();
+            out.sort();
+            out
+        };
+        let mine = || vec![receiver.clone()];
+
+        // The node DB on connect: x is a favorite, y is not; the source itself never counts.
+        apply(
+            from_radio::PayloadVariant::MyInfo(pb::MyNodeInfo {
+                my_node_num: source,
+                ..Default::default()
+            }),
+            DbSource::Physical,
+            Some(&receiver),
+            now - 100,
+        );
+        apply(
+            node_info(source, true),
+            DbSource::Physical,
+            Some(&receiver),
+            now - 100,
+        );
+        apply(
+            node_info(x, true),
+            DbSource::Physical,
+            Some(&receiver),
+            now - 100,
+        );
+        apply(
+            node_info(y, false),
+            DbSource::Physical,
+            Some(&receiver),
+            now - 100,
+        );
+        assert_eq!(favorites(), vec![(x, mine())]);
+
+        // Node infos from MQTT or without a receiver say nothing about a source.
+        apply(
+            node_info(z, true),
+            DbSource::Mqtt,
+            Some(&receiver),
+            now - 90,
+        );
+        apply(node_info(z, true), DbSource::Physical, None, now - 90);
+        assert_eq!(favorites(), vec![(x, mine())]);
+
+        // The app changes favorites through the mux.
+        apply(
+            admin(pb::admin_message::PayloadVariant::SetFavoriteNode(y)),
+            DbSource::Client,
+            None,
+            now - 80,
+        );
+        apply(
+            admin(pb::admin_message::PayloadVariant::RemoveFavoriteNode(x)),
+            DbSource::Client,
+            None,
+            now - 80,
+        );
+        assert_eq!(favorites(), vec![(y, mine())]);
+        // Admin aimed at another node is that node's business, not this source's.
+        let mut remote = admin(pb::admin_message::PayloadVariant::SetFavoriteNode(z));
+        if let from_radio::PayloadVariant::Packet(packet) = &mut remote {
+            packet.to = 0x0c0c_0001;
+        }
+        apply(remote, DbSource::Client, None, now - 70);
+        assert_eq!(favorites(), vec![(y, mine())]);
+
+        // A new node DB without y: y was dropped from the source's node DB.
+        apply(
+            from_radio::PayloadVariant::MyInfo(pb::MyNodeInfo {
+                my_node_num: source,
+                ..Default::default()
+            }),
+            DbSource::Physical,
+            Some(&receiver),
+            now - 50,
+        );
+        apply(
+            node_info(x, true),
+            DbSource::Physical,
+            Some(&receiver),
+            now - 50,
+        );
+        assert_eq!(favorites(), vec![(x, mine())]);
+    }
+
+    #[test]
+    fn text_messages_keep_their_reply_id() {
+        let db = database();
+        let reply = |id: u32, reply_id: u32| {
+            let mut frame = text_packet(id, 42, 0, "🟢 JT RT:\nCU:1.0% AT:0.0%");
+            if let Some(from_radio::PayloadVariant::Packet(packet)) = &mut frame.payload_variant {
+                if let Some(pb::mesh_packet::PayloadVariant::Decoded(data)) =
+                    &mut packet.payload_variant
+                {
+                    data.reply_id = reply_id;
+                }
+            }
+            frame
+        };
+        db.apply(write_reception(
+            reply(501, 77),
+            None,
+            DbSource::Physical,
+            "!0000002b",
+        ))
+        .unwrap();
+        db.apply(write_reception(
+            reply(502, 0),
+            None,
+            DbSource::Physical,
+            "!0000002b",
+        ))
+        .unwrap();
+        let read = |connection: &Connection| -> Vec<(i64, Option<i64>)> {
+            connection
+                .prepare("SELECT packet_id, reply_id FROM messages ORDER BY packet_id")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let connection = db.conn.lock().unwrap();
+        assert_eq!(read(&connection), [(501, Some(77)), (502, None)]);
+        // Schema v26 reads it back from the raw frames of older messages.
+        connection
+            .execute_batch("UPDATE messages SET reply_id = NULL")
+            .unwrap();
+        migrate_v26(&connection).unwrap();
+        assert_eq!(read(&connection), [(501, Some(77)), (502, None)]);
+    }
+
+    fn telemetry_packet(id: u32, from: u32, payload: Vec<u8>) -> pb::FromRadio {
+        pb::FromRadio {
+            id: 0,
+            payload_variant: Some(from_radio::PayloadVariant::Packet(pb::MeshPacket {
+                id,
+                from,
+                to: u32::MAX,
+                payload_variant: Some(pb::mesh_packet::PayloadVariant::Decoded(pb::Data {
+                    portnum: pb::PortNum::TelemetryApp as i32,
+                    payload,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn telemetry_bytes(variant: pb::telemetry::Variant) -> Vec<u8> {
+        pb::Telemetry {
+            variant: Some(variant),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn telemetry_and_gateway_status_are_kept_once_and_flagged() {
+        let db = database();
+        let gateway = 0x1234_abcd;
+        let physical = |frame| write_reception(frame, None, DbSource::Physical, "!1234abcd");
+        let status = |variant| pb::FromRadio {
+            id: 0,
+            payload_variant: Some(variant),
+        };
+
+        // The gateway's own LocalStats, sent to its app.
+        db.apply(physical(telemetry_packet(
+            11,
+            gateway,
+            telemetry_bytes(pb::telemetry::Variant::LocalStats(pb::LocalStats {
+                uptime_seconds: 3_600,
+                channel_utilization: 140.0,
+                heap_total_bytes: 276_488,
+                heap_free_bytes: 140_532,
+                noise_floor: -94,
+                num_packets_rx: 1_000,
+                ..Default::default()
+            })),
+        )))
+        .unwrap();
+        // Another node's weather, heard by the gateway and over MQTT: once.
+        let weather = telemetry_packet(
+            20,
+            0x0bad_cafe,
+            telemetry_bytes(pb::telemetry::Variant::EnvironmentMetrics(
+                pb::EnvironmentMetrics {
+                    temperature: Some(21.5),
+                    relative_humidity: Some(40.0),
+                    ..Default::default()
+                },
+            )),
+        );
+        db.apply(physical(weather.clone())).unwrap();
+        db.apply(write_reception(weather, None, DbSource::Mqtt, "!11223344"))
+            .unwrap();
+        // A payload that is not telemetry at all: kept, as `invalid`.
+        db.apply(physical(telemetry_packet(
+            30,
+            0x0bad_f00d,
+            vec![0xff, 0xff, 0xff],
+        )))
+        .unwrap();
+        // Status straight from the node; a queue answer to one sent packet
+        // and anything over MQTT are not the node's periodic status.
+        db.apply(physical(status(from_radio::PayloadVariant::QueueStatus(
+            pb::QueueStatus {
+                free: 16,
+                maxlen: 16,
+                ..Default::default()
+            },
+        ))))
+        .unwrap();
+        db.apply(physical(status(from_radio::PayloadVariant::QueueStatus(
+            pb::QueueStatus {
+                free: 3,
+                maxlen: 16,
+                mesh_packet_id: 77,
+                ..Default::default()
+            },
+        ))))
+        .unwrap();
+        db.apply(write_reception(
+            status(from_radio::PayloadVariant::QueueStatus(pb::QueueStatus {
+                free: 1,
+                ..Default::default()
+            })),
+            None,
+            DbSource::Mqtt,
+            "!11223344",
+        ))
+        .unwrap();
+        db.apply(physical(status(from_radio::PayloadVariant::MyInfo(
+            pb::MyNodeInfo {
+                my_node_num: gateway,
+                reboot_count: 12,
+                nodedb_count: 200,
+                ..Default::default()
+            },
+        ))))
+        .unwrap();
+        db.apply(physical(status(from_radio::PayloadVariant::Metadata(
+            pb::DeviceMetadata {
+                firmware_version: "2.8.301".into(),
+                role: pb::config::device_config::Role::ClientMute as i32,
+                ..Default::default()
+            },
+        ))))
+        .unwrap();
+
+        let rows: i64 = db
+            .reader()
+            .query_row("SELECT COUNT(*) FROM telemetry", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            rows, 6,
+            "local, environment, invalid, queue, myinfo, metadata"
+        );
+
+        let nodes = db.query_telemetry_latest(3_600).unwrap();
+        assert_eq!(nodes[0].node_num, gateway, "gateways come first");
+        assert!(nodes[0].gateway);
+        let kinds: Vec<&str> = nodes[0].kinds.keys().map(String::as_str).collect();
+        assert_eq!(kinds, ["local", "metadata", "myinfo", "queue"]);
+        let local = &nodes[0].kinds["local"];
+        assert!(local.local);
+        assert_eq!(local.metrics["noise_floor"], -94);
+        assert_eq!(local.metrics["heap_free_bytes"], 140_532);
+        assert_eq!(nodes[0].kinds["queue"].metrics["free"], 16);
+        assert_eq!(nodes[0].kinds["myinfo"].metrics["reboot_count"], 12);
+        assert_eq!(nodes[0].kinds["metadata"].metrics["role"], "CLIENT_MUTE");
+        assert_eq!(nodes[0].flags.len(), 1);
+        assert_eq!(nodes[0].flags[0].field, "channel_utilization");
+
+        let weather = nodes
+            .iter()
+            .find(|node| node.node_num == 0x0bad_cafe)
+            .unwrap();
+        assert!(!weather.gateway);
+        assert_eq!(weather.kinds["environment"].metrics["temperature"], 21.5);
+        assert_eq!(
+            weather.kinds["environment"].gateway.as_deref(),
+            Some("!1234abcd")
+        );
+        let broken = nodes
+            .iter()
+            .find(|node| node.node_num == 0x0bad_f00d)
+            .unwrap();
+        assert_eq!(broken.kinds["invalid"].metrics["payload_hex"], "ffffff");
+
+        // Retention: telemetry expires with the rest of the history.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE telemetry SET received_at = 1000", [])
+            .unwrap();
+        assert!(db.cleanup_older_than(1).unwrap() >= 6);
+        let rows: i64 = db
+            .reader()
+            .query_row("SELECT COUNT(*) FROM telemetry", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 0);
     }

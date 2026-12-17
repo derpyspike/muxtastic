@@ -29,7 +29,10 @@ impl Drop for ChildGuard {
 
 fn free_port() -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind an ephemeral port");
-    listener.local_addr().expect("read the local address").port()
+    listener
+        .local_addr()
+        .expect("read the local address")
+        .port()
 }
 
 fn config_path(physical_port: u16, server_port: u16) -> PathBuf {
@@ -136,8 +139,11 @@ async fn fake_node(mut socket: TcpStream, files: Files) {
                         send_from_radio(&mut socket, from_radio::PayloadVariant::FileInfo(file))
                             .await;
                     }
-                    send_from_radio(&mut socket, from_radio::PayloadVariant::ConfigCompleteId(id))
-                        .await;
+                    send_from_radio(
+                        &mut socket,
+                        from_radio::PayloadVariant::ConfigCompleteId(id),
+                    )
+                    .await;
                 }
                 Some(to_radio::PayloadVariant::XmodemPacket(frame)) => {
                     let control = Control::try_from(frame.control).unwrap_or(Control::Nul);
@@ -164,7 +170,11 @@ async fn fake_node(mut socket: TcpStream, files: Files) {
                             xmodem(Control::Ack, 0, &[])
                         }
                         Control::Soh | Control::Stx if receiving.is_some() => {
-                            receiving.as_mut().unwrap().1.extend_from_slice(&frame.buffer);
+                            receiving
+                                .as_mut()
+                                .unwrap()
+                                .1
+                                .extend_from_slice(&frame.buffer);
                             xmodem(Control::Ack, frame.seq, &[])
                         }
                         Control::Eot if receiving.is_some() => {
@@ -210,7 +220,9 @@ struct App {
 impl App {
     /// Connect and take the config replay; returns its file list.
     async fn connect(port: u16) -> (Self, Vec<pb::FileInfo>) {
-        let stream = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
         let mut app = Self {
             stream,
             decoder: FrameDecoder::new(),
@@ -218,7 +230,10 @@ impl App {
         app.send(to_radio::PayloadVariant::WantConfigId(777)).await;
         let mut files = Vec::new();
         loop {
-            let frame = app.next(Duration::from_secs(15)).await.expect("config replay");
+            let frame = app
+                .next(Duration::from_secs(15))
+                .await
+                .expect("config replay");
             match frame.payload_variant {
                 Some(from_radio::PayloadVariant::FileInfo(file)) => files.push(file),
                 Some(from_radio::PayloadVariant::ConfigCompleteId(777)) => break,
@@ -237,8 +252,10 @@ impl App {
     }
 
     async fn send_xmodem(&mut self, control: Control, seq: u32, buffer: &[u8]) {
-        self.send(to_radio::PayloadVariant::XmodemPacket(xmodem(control, seq, buffer)))
-            .await;
+        self.send(to_radio::PayloadVariant::XmodemPacket(xmodem(
+            control, seq, buffer,
+        )))
+        .await;
     }
 
     async fn next(&mut self, wait: Duration) -> Option<pb::FromRadio> {
@@ -269,7 +286,9 @@ impl App {
     }
 
     async fn expect_xmodem(&mut self) -> pb::XModem {
-        self.next_xmodem(Duration::from_secs(5)).await.expect("an XModem frame")
+        self.next_xmodem(Duration::from_secs(5))
+            .await
+            .expect("an XModem frame")
     }
 
     /// Read a whole file: open with `STX` 0, ACK every block until `EOT`.
@@ -296,7 +315,9 @@ fn control(frame: &pb::XModem) -> Control {
 
 #[tokio::test]
 async fn one_app_at_a_time_reads_and_writes_files_on_the_node() {
-    let physical = TokioListener::bind(("127.0.0.1", 0)).await.expect("bind the fake node");
+    let physical = TokioListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind the fake node");
     let physical_port = physical.local_addr().expect("local addr").port();
     let server_port = free_port();
     let path = config_path(physical_port, server_port);
@@ -333,12 +354,20 @@ async fn one_app_at_a_time_reads_and_writes_files_on_the_node() {
     // The replay lists the node's files.
     let (mut alice, listed) = App::connect(server_port).await;
     let (mut bob, _) = App::connect(server_port).await;
-    let mut names: Vec<_> = listed.iter().map(|f| (f.file_name.as_str(), f.size_bytes)).collect();
+    let mut names: Vec<_> = listed
+        .iter()
+        .map(|f| (f.file_name.as_str(), f.size_bytes))
+        .collect();
     names.sort();
-    assert_eq!(names, [("/prefs/config.proto", 300), ("/static/hello.txt", 5)]);
+    assert_eq!(
+        names,
+        [("/prefs/config.proto", 300), ("/static/hello.txt", 5)]
+    );
 
     // Alice opens a read; Bob is refused while it runs and sees none of it.
-    alice.send_xmodem(Control::Stx, 0, b"/prefs/config.proto").await;
+    alice
+        .send_xmodem(Control::Stx, 0, b"/prefs/config.proto")
+        .await;
     let first = alice.expect_xmodem().await;
     assert_eq!((control(&first), first.seq), (Control::Soh, 1));
     bob.send_xmodem(Control::Stx, 0, b"/static/hello.txt").await;
@@ -373,7 +402,11 @@ async fn one_app_at_a_time_reads_and_writes_files_on_the_node() {
     bob.send_xmodem(Control::Eot, 0, &[]).await;
     assert_eq!(control(&bob.expect_xmodem().await), Control::Ack);
     assert_eq!(
-        files.lock().unwrap().get("/static/new.txt").map(Vec::as_slice),
+        files
+            .lock()
+            .unwrap()
+            .get("/static/new.txt")
+            .map(Vec::as_slice),
         Some(&b"written by bob"[..])
     );
 
@@ -383,7 +416,9 @@ async fn one_app_at_a_time_reads_and_writes_files_on_the_node() {
     assert_eq!(bob.read_file("/static/hello.txt").await, b"hello");
 
     // An app that leaves in the middle of a transfer frees it.
-    alice.send_xmodem(Control::Stx, 0, b"/prefs/config.proto").await;
+    alice
+        .send_xmodem(Control::Stx, 0, b"/prefs/config.proto")
+        .await;
     assert_eq!(control(&alice.expect_xmodem().await), Control::Soh);
     bob.send_xmodem(Control::Stx, 0, b"/static/hello.txt").await;
     assert_eq!(control(&bob.expect_xmodem().await), Control::Can);

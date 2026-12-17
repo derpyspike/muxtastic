@@ -41,6 +41,22 @@ pub fn position(packet: &pb::MeshPacket) -> Option<pb::Position> {
     (latitude != 0 || longitude != 0).then_some(position)
 }
 
+/// Device metrics (battery, channel use, airtime, uptime) from a telemetry
+/// packet.
+pub fn device_metrics(packet: &pb::MeshPacket) -> Option<pb::DeviceMetrics> {
+    let data = decoded(packet)?;
+    if data.portnum != pb::PortNum::TelemetryApp as i32 {
+        return None;
+    }
+    match pb::Telemetry::decode(data.payload.as_slice())
+        .ok()?
+        .variant?
+    {
+        pb::telemetry::Variant::DeviceMetrics(metrics) => Some(metrics),
+        _ => None,
+    }
+}
+
 /// Hops the packet travelled before it reached the local node.
 ///
 /// Uses the sender's `hop_start` when the packet carries a usable one. Older

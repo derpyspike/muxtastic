@@ -38,6 +38,26 @@ flag of the channel the message belongs to. The channel is taken from the
 envelope's `channel_id`, or from the topic (`msh/{region}/2/e/{channel}/...`);
 a channel the node does not list by that name is allowed.
 
+**OK to MQTT per packet.** Unless `ignore_ok_to_mqtt=true`, the raw gateway,
+the standard mirror and the proxy relay also respect the sender's OK to MQTT
+bit (bit 0 of the `Data` bitfield, set from its `config_ok_to_mqtt`), as the
+firmware does in `MQTT::onSend`:
+
+- a decoded packet with the bit clear, or with no bitfield at all, is not
+  published;
+- the connected node's own packets always are (the copies it hands its app
+  carry no bitfield yet);
+- an encrypted packet is checked against the decoded copy the node delivered
+  just before (the firmware hands its app the decoded packet before its MQTT
+  module runs), which covers the node's own proxy envelopes with
+  `encryption_enabled`. An encrypted packet whose decoded copy was never seen
+  cannot be read and is published as before.
+
+The firmware skips this check for brokers on a private address; Muxtastic does
+not, so for a private broker that should carry everything set
+`ignore_ok_to_mqtt=true`. Held-back packets are counted as `dropped_not_ok` in
+the periodic "MQTT bridge stats" log line.
+
 Proxy messages sent by a connected client are never published as retained, and
 a proxy topic outside `{root_topic}/` is placed under it.
 

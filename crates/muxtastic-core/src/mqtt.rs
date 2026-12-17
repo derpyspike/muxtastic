@@ -425,6 +425,53 @@ impl RecentIds {
     }
 }
 
+/// Whether the sender of `packet` lets gateways upload it to MQTT, as the
+/// firmware decides it (`MQTT::onSend`): bit 0 of the decoded `Data`
+/// bitfield, where a missing bitfield means no. Packets from the connected
+/// node itself (`node_num`) are always allowed: they are its own, and the
+/// copies it hands its app have no bitfield yet. `None` for an encrypted
+/// packet: the bit is inside the ciphertext.
+pub fn sender_allows_mqtt(packet: &pb::MeshPacket, node_num: u32) -> Option<bool> {
+    if packet.from == 0 || packet.from == node_num {
+        return Some(true);
+    }
+    match &packet.payload_variant {
+        Some(pb::mesh_packet::PayloadVariant::Decoded(data)) => {
+            Some(data.bitfield.is_some_and(|bits| bits & 1 != 0))
+        }
+        _ => None,
+    }
+}
+
+/// Packets (sender, id) seen decoded with OK to MQTT off, so the encrypted
+/// copy of the same packet (a proxy envelope with `encryption_enabled`) can
+/// be held back too. The node hands its app the decoded copy before its
+/// MQTT module runs.
+#[derive(Debug, Clone)]
+pub struct RecentPacketKeys {
+    inner: RecentWindow<u64>,
+}
+
+impl RecentPacketKeys {
+    pub fn new(window_ms: u64, capacity: usize) -> Self {
+        Self {
+            inner: RecentWindow::new(window_ms, capacity),
+        }
+    }
+
+    fn key(from: u32, id: u32) -> u64 {
+        (u64::from(from) << 32) | u64::from(id)
+    }
+
+    pub fn contains(&mut self, from: u32, id: u32, now_ms: u64) -> bool {
+        self.inner.contains(&Self::key(from, id), now_ms)
+    }
+
+    pub fn note(&mut self, from: u32, id: u32, now_ms: u64) {
+        self.inner.note(Self::key(from, id), now_ms);
+    }
+}
+
 /// Fixed-window echo suppression keyed by a hash of topic plus payload.
 #[derive(Debug, Clone)]
 pub struct RecentPublishes {
@@ -459,6 +506,39 @@ fn publish_key(topic: &str, payload: &[u8]) -> u64 {
 mod tests {
     use super::*;
     use crate::config::*;
+
+    #[test]
+    fn sender_allows_mqtt_follows_the_bitfield() {
+        const NODE: u32 = 0x1000_0001;
+        let packet = |from: u32, bitfield: Option<u32>| pb::MeshPacket {
+            from,
+            id: 7,
+            payload_variant: Some(pb::mesh_packet::PayloadVariant::Decoded(pb::Data {
+                bitfield,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(sender_allows_mqtt(&packet(5, Some(1)), NODE), Some(true));
+        assert_eq!(sender_allows_mqtt(&packet(5, Some(0b11)), NODE), Some(true));
+        // Want-response alone, or no bitfield at all, is not consent.
+        assert_eq!(
+            sender_allows_mqtt(&packet(5, Some(0b10)), NODE),
+            Some(false)
+        );
+        assert_eq!(sender_allows_mqtt(&packet(5, None), NODE), Some(false));
+        // The connected node's own packets always go.
+        assert_eq!(sender_allows_mqtt(&packet(NODE, None), NODE), Some(true));
+        let mut encrypted = packet(5, None);
+        encrypted.payload_variant = Some(pb::mesh_packet::PayloadVariant::Encrypted(vec![1, 2]));
+        assert_eq!(sender_allows_mqtt(&encrypted, NODE), None);
+
+        let mut keys = RecentPacketKeys::new(1_000, 8);
+        keys.note(5, 7, 0);
+        assert!(keys.contains(5, 7, 500));
+        assert!(!keys.contains(5, 8, 500) && !keys.contains(6, 7, 500));
+        assert!(!keys.contains(5, 7, 2_000), "entries expire");
+    }
 
     fn primary() -> MqttBridgeConfig {
         MqttBridgeConfig::default()

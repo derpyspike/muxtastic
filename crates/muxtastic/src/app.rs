@@ -236,7 +236,10 @@ impl AppState {
             .client_gone(id);
         if abandoned {
             // The firmware would stay in the transfer; end it there too.
-            info!(client = id, "cancelling the XModem transfer of a client that left");
+            info!(
+                client = id,
+                "cancelling the XModem transfer of a client that left"
+            );
             self.queue_to_node(muxtastic_core::xmodem::cancel_to_node().encode_to_vec());
         }
         self.clients

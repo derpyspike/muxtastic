@@ -76,7 +76,7 @@ impl XmodemLock {
             Control::Eot | Control::Can => true,
             _ if opens => false,
             // A stray frame (an ACK after the end, say) does not hold the lock.
-            _ => same.map_or(true, |owner| owner.finished),
+            _ => same.is_none_or(|owner| owner.finished),
         };
         self.owner = Some(Owner {
             client,
@@ -160,7 +160,9 @@ pub fn cancel_frame() -> pb::FromRadio {
 mod tests {
     use super::*;
 
-    const GO: Claim = Claim::Granted { cancel_first: false };
+    const GO: Claim = Claim::Granted {
+        cancel_first: false,
+    };
 
     fn frame(control: Control, seq: u32) -> pb::XModem {
         pb::XModem {
@@ -241,7 +243,10 @@ mod tests {
         lock.claim(1, &open_write(), t);
         assert!(!lock.client_gone(2));
         assert_eq!(lock.running(t), Some(1));
-        assert!(lock.client_gone(1), "a running transfer must be cancelled on the node");
+        assert!(
+            lock.client_gone(1),
+            "a running transfer must be cancelled on the node"
+        );
         assert_eq!(lock.from_node(&frame(Control::Ack, 0), t), None);
         assert_eq!(lock.claim(2, &open_write(), t), GO);
 
@@ -249,8 +254,14 @@ mod tests {
         lock.claim(1, &open_write(), t);
         let later = t + IDLE;
         let almost = later - Duration::from_millis(1);
-        assert_eq!(lock.claim(2, &open_write(), almost), Claim::Busy { owner: 1 });
-        assert_eq!(lock.claim(2, &open_write(), later), Claim::Granted { cancel_first: true });
+        assert_eq!(
+            lock.claim(2, &open_write(), almost),
+            Claim::Busy { owner: 1 }
+        );
+        assert_eq!(
+            lock.claim(2, &open_write(), later),
+            Claim::Granted { cancel_first: true }
+        );
         // Node frames after a long silence are not sent to anyone.
         assert_eq!(lock.from_node(&frame(Control::Ack, 0), later + IDLE), None);
     }
@@ -267,6 +278,9 @@ mod tests {
     #[test]
     fn with_no_transfer_node_frames_go_nowhere() {
         let mut lock = XmodemLock::new();
-        assert_eq!(lock.from_node(&frame(Control::Soh, 1), Instant::now()), None);
+        assert_eq!(
+            lock.from_node(&frame(Control::Soh, 1), Instant::now()),
+            None
+        );
     }
 }

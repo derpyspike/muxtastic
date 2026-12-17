@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#1e1e2e">
   <title>Muxtastic</title>
   <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/themes.js"></script>
 </head>
 <body>
   <header class="top">
@@ -16,17 +17,20 @@
           <p id="version">loading…</p>
       </div>
     </div>
-    <div id="node-strips"></div>
     <div class="top-right">
       <div class="pills" id="status-pills"></div>
+      <label class="theme-picker" title="Colour theme, saved in this browser"><span aria-hidden="true">🎨</span><select id="theme-select" aria-label="Colour theme"></select></label>
       <label class="toggle"><input type="checkbox" id="auto-refresh" checked> live</label>
     </div>
   </header>
+  <div id="node-strips" class="node-strips" role="list" aria-label="Connected nodes"></div>
 
   <nav class="tabs" id="tabs" role="tablist" aria-label="Dashboard sections">
     <button data-tab="stats" class="active" aria-selected="true" role="tab" aria-controls="tab-stats">Mesh Stats</button>
     <button data-tab="chat" aria-selected="false" role="tab" aria-controls="tab-chat">Chat</button>
     <button data-tab="nodes" aria-selected="false" role="tab" aria-controls="tab-nodes">Nodes</button>
+    <button data-tab="telemetry" aria-selected="false" role="tab" aria-controls="tab-telemetry">Telemetry</button>
+    <button data-tab="nexus" aria-selected="false" role="tab" aria-controls="tab-nexus">Nexus</button>
     <button data-tab="map" aria-selected="false" role="tab" aria-controls="tab-map">Map</button>
     <button data-tab="aircraft" aria-selected="false" role="tab" aria-controls="tab-aircraft">Aircraft</button>
     <button data-tab="packets" aria-selected="false" role="tab" aria-controls="tab-packets">Packets</button>
@@ -128,6 +132,21 @@
           <option value="rnode">Reticulum</option>
         </select>
         <input id="node-search" type="search" placeholder="Filter nodes by name or id…">
+        <select id="node-age-filter" aria-label="Last heard" title="When the node was last heard">
+          <option value="">Heard any time</option>
+          <option value="3600">Heard in the last hour</option>
+          <option value="86400">Heard in the last 24 hours</option>
+          <option value="604800">Heard in the last 7 days</option>
+          <option value="2592000">Heard in the last 30 days</option>
+          <option value="-86400">Silent for 24+ hours</option>
+          <option value="-604800">Silent for 7+ days</option>
+        </select>
+        <select id="node-jtype-filter" aria-label="Type" hidden><option value="">All types</option></select>
+        <select id="node-mcfw-filter" aria-label="Firmware" title="Firmware from the FEAT2 tag of the node's last advert" hidden><option value="">All firmware</option></select>
+        <select id="node-mcregion-filter" aria-label="Region" title="Region scope of the node's newest advert" hidden><option value="">All regions</option></select>
+        <select id="node-mchash-filter" aria-label="Path hash size" title="Path hash size of the node's newest flood advert" hidden><option value="">Any hash size</option></select>
+        <select id="node-jgateway-filter" aria-label="Gateway" title="The gateway that heard the node last" hidden><option value="">All gateways</option></select>
+        <select id="node-jflag-filter" aria-label="Details" hidden><option value="">Any details</option></select>
         <select id="node-role-filter"><option value="">All roles</option></select>
         <select id="node-via-filter">
           <option value="">All sources</option>
@@ -136,12 +155,31 @@
         </select>
         <select id="node-hardware-filter"><option value="">All hardware</option></select>
         <select id="node-channel-filter"><option value="">All channels</option></select>
+        <select id="node-idkind-filter" title="Meshtastic 2.8+ makes a node's NodeNum the CRC-32 of its public key; older firmware took it from the MAC address">
+          <option value="">All NodeIDs</option>
+          <option value="2.8">2.8+ NodeID (from key)</option>
+          <option value="legacy">Legacy NodeID</option>
+          <option value="unknown">No key known</option>
+          <option value="renumbered">Renumbered by 2.8</option>
+          <option value="shared">Shared keys</option>
+        </select>
+        <select id="node-okmqtt-filter" title="The node's OK to MQTT setting, from the last packet it sent that carries the flag">
+          <option value="">Any OK to MQTT</option>
+          <option value="yes">OK to MQTT</option>
+          <option value="no">Not OK to MQTT</option>
+          <option value="unknown">OK to MQTT unknown</option>
+          <option value="changed">OK to MQTT changed</option>
+        </select>
         <span class="muted" id="nodes-count"></span>
       </div>
+      <div class="id-stats" id="nodes-id-stats"></div>
+      <div class="dupkeys" id="nodes-dupkeys"></div>
       <div class="table-wrap" id="nodes-mt-table">
         <table class="wide">
           <thead><tr>
             <th data-sort="name">Node</th><th data-sort="id">ID</th>
+            <th data-sort="idkind" title="2.8+: the NodeNum is the CRC-32 of the node's public key, as Meshtastic 2.8+ sets it. Legacy: it is not (older firmware took it from the MAC address).">NodeID</th>
+            <th data-sort="okmqtt" title="The node's OK to MQTT setting (config_ok_to_mqtt), from the last packet it sent that carries the flag. Gateways on public brokers do not upload packets without it.">MQTT ok</th>
             <th data-sort="last_heard">Last heard</th><th data-sort="snr" class="num">SNR</th>
             <th data-sort="hops" class="num">Hops</th><th data-sort="sf" title="Spreading factor of the last packet heard directly (0 hops) from the node">SF</th><th data-sort="battery" class="num">Battery</th>
             <th data-sort="role">Role</th><th data-sort="hardware">Hardware</th>
@@ -154,7 +192,7 @@
       <div class="table-wrap" id="nodes-jraw-table" hidden>
         <table class="wide">
           <thead><tr>
-            <th data-jsort="name">Node</th><th data-jsort="hash">Hash</th><th data-jsort="type">Type</th><th data-jsort="sf" title="Spreading factor of the last advert heard directly (empty path) from the node">SF</th><th data-jsort="gateway">Gateway</th>
+            <th data-jsort="name">Node</th><th data-jsort="hash">Hash</th><th data-jsort="type">Type</th><th data-jsort="feat1" class="mc-only" title="FEAT1 of the node's last advert, as sent. Stock MeshCore, ZephCore, OxiMesh and Nexus leave it out.">FEAT1</th><th data-jsort="feat2" class="mc-only" title="FEAT2 of the node's last advert, as sent, and how it decodes when it is a firmware tag (ZephCore 'Z', OxiMesh 'O', Nexus 'J').">FEAT2</th><th data-jsort="firmware" class="mc-only" title="Firmware and version the FEAT2 tag names">Firmware</th><th data-jsort="clock" class="mc-only" title="How far the node's clock was off in its newest advert: its own time minus when we first heard it. Red past a day, amber past 5 minutes.">Clock</th><th data-jsort="adverts" class="mc-only" title="Distinct adverts heard (copies count once) and the average time between them">Adverts</th><th data-jsort="hops" class="mc-only num" title="Fewest hops any copy of its adverts took to reach a gateway; 0 = a gateway hears it directly">Closest</th><th data-jsort="hashsize" class="mc-only" title="Path hash size of the node's newest flood advert (1, 2 or 3 bytes)">Hash</th><th data-jsort="region" class="mc-only" title="Region scope of the node's newest advert">Region</th><th data-jsort="sf" title="Spreading factor of the last advert heard directly (empty path) from the node">SF</th><th data-jsort="gateway">Gateway</th>
             <th data-jsort="frames" class="num">Frames</th><th data-jsort="first_heard">First heard</th><th data-jsort="last_heard">Last heard</th><th data-jsort="position">Position</th><th data-jsort="key">Public key</th>
           </tr></thead>
           <tbody id="nodes-jraw-body"></tbody>
@@ -210,6 +248,13 @@
           <option value="true">Decrypted</option>
           <option value="false">Not decrypted</option>
         </select>
+        <select id="packet-okmqtt" title="The sender's OK to MQTT flag (Data bitfield bit 0); only readable on decoded packets">
+          <option value="">Any OK to MQTT</option>
+          <option value="yes">OK to MQTT</option>
+          <option value="no">Not OK to MQTT</option>
+          <option value="unset">No flag (old firmware)</option>
+          <option value="unknown">Unknown (encrypted)</option>
+        </select>
         <select id="jraw-payload" hidden aria-label="Payload type"><option value="">All payload types</option></select>
         <select id="jraw-channel" hidden aria-label="Channel"><option value="">All channels</option></select>
         <select id="jraw-decrypted" hidden aria-label="Decryption">
@@ -229,7 +274,7 @@
           <thead id="packets-head"><tr>
             <th>Time</th><th>From</th><th>To</th><th>Protocol</th><th>Contents</th>
             <th>Channel</th><th>Gateways</th><th class="num">Bytes</th>
-            <th class="num">SNR</th><th class="num">RSSI</th><th>Source</th>
+            <th class="num">SNR</th><th class="num">RSSI</th><th>MQTT ok</th><th>Source</th>
           </tr></thead>
           <tbody id="packets-body"></tbody>
         </table>
@@ -337,6 +382,100 @@
         <span class="muted" id="traces-count"></span>
       </div>
       <div id="traces-list" class="trace-list"></div>
+    </section>
+
+    <section id="tab-telemetry" class="panel">
+      <div class="toolbar">
+        <div class="seg" id="telemetry-scope" role="group" aria-label="Which nodes">
+          <button type="button" data-scope="gateways" class="active" aria-pressed="true">Sources</button>
+          <button type="button" data-scope="routers" aria-pressed="false" title="Nodes whose role is Router, Router client or Router late">Routers</button>
+          <button type="button" data-scope="favorites" aria-pressed="false" title="Nodes a source has marked as favorite in its node DB">Favorites</button>
+          <button type="button" data-scope="all" aria-pressed="false">All nodes</button>
+        </div>
+        <input id="telemetry-search" type="search" placeholder="Name or !id" aria-label="Search nodes">
+        <span class="muted" id="telemetry-count"></span>
+        <span class="bad-value" id="telemetry-bad" hidden></span>
+      </div>
+      <p class="muted panel-note">What nodes report about themselves over the last 7 days: device metrics every minute
+        and LocalStats (heap, noise floor, packet counters) every 15 minutes from the sources to the mux, and whatever
+        telemetry other nodes broadcast. Values in red cannot be right or are stale; they are kept as sent.</p>
+      <div class="table-wrap">
+        <table class="telemetry-table">
+          <thead><tr>
+            <th>Node</th><th>Reports</th><th>Firmware</th><th class="num">Ch util</th><th class="num">Airtime TX</th>
+            <th class="num">Noise floor</th><th class="num">Heap free</th><th class="num">Uptime</th>
+            <th class="num">Battery</th><th class="num">Queue</th><th class="num">RX bad</th><th>Sensors</th><th>Last report</th>
+          </tr></thead>
+          <tbody id="telemetry-list"></tbody>
+        </table>
+      </div>
+      <section class="block">
+        <div class="block-head">
+          <h2 id="telemetry-chart-title">Charts</h2>
+          <span class="muted" id="telemetry-chart-sub"></span>
+        </div>
+        <div id="telemetry-range"></div>
+        <div id="telemetry-flags"></div>
+        <div id="telemetry-charts" class="telemetry-charts"></div>
+      </section>
+    </section>
+
+    <section id="tab-nexus" class="panel">
+      <div class="toolbar">
+        <input id="nexus-search" type="search" placeholder="Name or !id" aria-label="Search nodes">
+        <select id="nexus-firmware" aria-label="Firmware">
+          <option value="">All firmware</option>
+          <option value="nexus">Nexus 2.8 (JT)</option>
+          <option value="oximesh">OxiMesh (OM)</option>
+          <option value="nexus27">Nexus 2.7</option>
+          <option value="pong">Ping bots</option>
+        </select>
+        <span class="muted" id="nexus-count"></span>
+        <span class="bad-value" id="nexus-bad" hidden></span>
+      </div>
+      <p class="muted panel-note">Answers to <code>/nexus</code>, <code>/jt</code> and <code>/jent</code> commands heard on the
+        channels Muxtastic can read, over the last 7 days, and the pongs of ping bots. Values are the newest each node sent;
+        RSSI, SNR and hops are how that node heard the command. Values in red cannot be right; they are kept as sent.</p>
+      <div class="table-wrap">
+        <table class="telemetry-table nexus-table">
+          <thead><tr>
+            <th>Node</th><th>Firmware</th><th class="num">Battery</th><th class="num">Ch util</th><th class="num">Airtime TX</th>
+            <th class="num">Temperature</th><th class="num">Humidity</th><th class="num">Pressure</th><th class="num">INA</th>
+            <th class="num">Uptime</th><th class="num" title="How the node heard the last command it answered (RT, RSSI) or the ping (pongs)">Heard</th>
+            <th class="num">Replies</th><th>Last reply</th>
+          </tr></thead>
+          <tbody id="nexus-list"></tbody>
+        </table>
+      </div>
+      <section class="block">
+        <div class="block-head">
+          <h2 id="nexus-chart-title">Charts</h2>
+          <span class="muted" id="nexus-chart-sub"></span>
+        </div>
+        <div id="nexus-range"></div>
+        <div id="nexus-flags"></div>
+        <div id="nexus-charts" class="telemetry-charts"></div>
+      </section>
+      <section class="block">
+        <div class="block-head">
+          <h2>Commands and replies</h2>
+          <span class="muted" id="nexus-ex-count"></span>
+        </div>
+        <div class="toolbar">
+          <select id="nexus-ex-scope" aria-label="Which nodes">
+            <option value="node">The selected node</option>
+            <option value="">All nodes</option>
+          </select>
+          <select id="nexus-ex-kind" aria-label="Which exchanges">
+            <option value="">Everything</option>
+            <option value="answered">Answered commands</option>
+            <option value="unanswered">Commands nobody answered</option>
+            <option value="loose">Replies without a command</option>
+            <option value="pong">Pongs</option>
+          </select>
+        </div>
+        <div id="nexus-exchanges" class="nexus-exchanges"></div>
+      </section>
     </section>
 
     <section id="tab-sources" class="panel">

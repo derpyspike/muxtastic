@@ -48,8 +48,8 @@ pub struct BatchEntry {
 /// trailing bytes that did not make a whole entry.
 pub fn parse_batch(bytes: &[u8]) -> (Vec<BatchEntry>, usize) {
     let mut entries = Vec::with_capacity(bytes.len() / ENTRY_LEN);
-    let mut chunks = bytes.chunks_exact(ENTRY_LEN);
-    for entry in &mut chunks {
+    let (chunks, rest) = bytes.as_chunks::<ENTRY_LEN>();
+    for entry in chunks {
         let mut frame = [0u8; FRAME_LEN];
         frame.copy_from_slice(&entry[3..]);
         entries.push(BatchEntry {
@@ -58,7 +58,7 @@ pub fn parse_batch(bytes: &[u8]) -> (Vec<BatchEntry>, usize) {
             frame,
         });
     }
-    (entries, chunks.remainder().len())
+    (entries, rest.len())
 }
 
 /// The Mode S CRC remainder of a whole frame: 0 when the parity is right
@@ -165,7 +165,7 @@ const CALLSIGN_CHARS: &[u8; 64] =
     b"#ABCDEFGHIJKLMNOPQRSTUVWXYZ##### ###############0123456789######";
 
 pub fn decode(frame: &[u8; FRAME_LEN]) -> Decoded {
-    let df = (frame[0] >> 3) as u8;
+    let df = frame[0] >> 3;
     let crc_error = crc_remainder(frame) != 0;
     if df != 17 && df != 18 {
         return Decoded {
@@ -333,7 +333,11 @@ fn velocity(me: &[u8]) -> Message {
             rate
         }
     });
-    let factor = if subtype == 2 || subtype == 4 { 4.0 } else { 1.0 };
+    let factor = if subtype == 2 || subtype == 4 {
+        4.0
+    } else {
+        1.0
+    };
     match subtype {
         1 | 2 => {
             let vew = bits(me, 15, 10) as f64;
@@ -362,7 +366,7 @@ fn velocity(me: &[u8]) -> Message {
             Message::Velocity {
                 ground_speed_kt: None,
                 track_deg: None,
-                airspeed_kt: (raw != 0.0).then(|| (raw - 1.0) * factor),
+                airspeed_kt: (raw != 0.0).then_some((raw - 1.0) * factor),
                 airspeed_true: bits(me, 25, 1) == 1,
                 heading_deg,
                 vertical_rate_fpm,
@@ -764,7 +768,12 @@ mod tests {
     fn decodes_an_airborne_position_globally_and_locally() {
         let even = decode(&frame("8D40621D58C382D690C8AC2863A7"));
         let odd = decode(&frame("8D40621D58C386435CC412692AD6"));
-        let Message::AirbornePosition { altitude_ft, cpr: even_cpr, .. } = &even.message else {
+        let Message::AirbornePosition {
+            altitude_ft,
+            cpr: even_cpr,
+            ..
+        } = &even.message
+        else {
             panic!("expected a position");
         };
         let Message::AirbornePosition { cpr: odd_cpr, .. } = &odd.message else {
@@ -775,16 +784,26 @@ mod tests {
 
         // The even frame is the newer one.
         let (lat, lon) = global_airborne(*even_cpr, *odd_cpr, false).unwrap();
-        assert!(close(lat, 52.25720, 0.0001) && close(lon, 3.91937, 0.0001), "{lat} {lon}");
+        assert!(
+            close(lat, 52.25720, 0.0001) && close(lon, 3.91937, 0.0001),
+            "{lat} {lon}"
+        );
 
         let (lat, lon) = local(*even_cpr, (52.258, 3.918), false);
-        assert!(close(lat, 52.25720, 0.0001) && close(lon, 3.91937, 0.0001), "{lat} {lon}");
+        assert!(
+            close(lat, 52.25720, 0.0001) && close(lon, 3.91937, 0.0001),
+            "{lat} {lon}"
+        );
     }
 
     #[test]
     fn decodes_ground_speed_and_airspeed() {
-        let Message::Velocity { ground_speed_kt, track_deg, vertical_rate_fpm, .. } =
-            decode(&frame("8D485020994409940838175B284F")).message
+        let Message::Velocity {
+            ground_speed_kt,
+            track_deg,
+            vertical_rate_fpm,
+            ..
+        } = decode(&frame("8D485020994409940838175B284F")).message
         else {
             panic!("expected velocity");
         };
@@ -792,8 +811,13 @@ mod tests {
         assert!(close(track_deg.unwrap(), 182.88, 0.01));
         assert_eq!(vertical_rate_fpm, Some(-832));
 
-        let Message::Velocity { airspeed_kt, airspeed_true, heading_deg, vertical_rate_fpm, .. } =
-            decode(&frame("8DA05F219B06B6AF189400CBC33F")).message
+        let Message::Velocity {
+            airspeed_kt,
+            airspeed_true,
+            heading_deg,
+            vertical_rate_fpm,
+            ..
+        } = decode(&frame("8DA05F219B06B6AF189400CBC33F")).message
         else {
             panic!("expected velocity");
         };
@@ -810,7 +834,12 @@ mod tests {
         let odd = decode(&frame("8C4841753A8A35323FAEBDAC702D"));
         let even = decode(&frame("8C4841753AAB238733C8CD4020B1"));
         assert!(!odd.crc_error && !even.crc_error);
-        let Message::SurfacePosition { speed_kt, track_deg, cpr } = odd.message else {
+        let Message::SurfacePosition {
+            speed_kt,
+            track_deg,
+            cpr,
+        } = odd.message
+        else {
             panic!("expected a surface position, got {:?}", odd.message);
         };
         assert!(cpr.odd);
@@ -818,7 +847,10 @@ mod tests {
         assert_eq!(speed_kt, Some(16.0));
         assert!(close(track_deg.unwrap(), 98.4375, 0.001));
         let (lat, lon) = local(cpr, (51.990, 4.375), true);
-        assert!(close(lat, 52.32061, 0.00001) && close(lon, 4.73473, 0.00001), "{lat} {lon}");
+        assert!(
+            close(lat, 52.32061, 0.00001) && close(lon, 4.73473, 0.00001),
+            "{lat} {lon}"
+        );
 
         // The even frame, a little earlier, puts it a few hundred metres away
         // on the same airfield.
@@ -832,7 +864,9 @@ mod tests {
     #[test]
     fn decodes_squawk_digits() {
         // 7700: A=7 B=7 C=0 D=0 -> A1 A2 A4 B1 B2 B4 set.
-        let id13 = [1, 3, 5, 7, 9, 11].iter().fold(0, |id, n| id | (1 << (12 - n)));
+        let id13 = [1, 3, 5, 7, 9, 11]
+            .iter()
+            .fold(0, |id, n| id | (1 << (12 - n)));
         assert_eq!(squawk(id13), "7700");
         // 1200: A=1 (A1), B=2 (B2).
         assert_eq!(squawk((1 << (12 - 1)) | (1 << (12 - 9))), "1200");
@@ -860,7 +894,10 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].offset_ms, 300);
         assert_eq!(entries[0].rssi, -71);
-        assert_eq!(avr_line(&entries[0].frame), "*8D4840D6202CC371C32CE0576098;\n");
+        assert_eq!(
+            avr_line(&entries[0].frame),
+            "*8D4840D6202CC371C32CE0576098;\n"
+        );
     }
 
     #[test]
@@ -871,13 +908,23 @@ mod tests {
         let t = 1_000_000;
         // Odd first: with a receiver position it is located locally.
         let update = tracker.apply(&id, t, near).unwrap();
-        assert_eq!(update.aircraft.position_quality, Some(PositionQuality::Receiver));
+        assert_eq!(
+            update.aircraft.position_quality,
+            Some(PositionQuality::Receiver)
+        );
         // Even two seconds later: the pair decodes globally.
         let update = tracker
-            .apply(&decode(&frame("8D40621D58C382D690C8AC2863A7")), t + 2_000, near)
+            .apply(
+                &decode(&frame("8D40621D58C382D690C8AC2863A7")),
+                t + 2_000,
+                near,
+            )
             .unwrap();
         assert!(update.new_position);
-        assert_eq!(update.aircraft.position_quality, Some(PositionQuality::Global));
+        assert_eq!(
+            update.aircraft.position_quality,
+            Some(PositionQuality::Global)
+        );
         let (lat, lon) = update.aircraft.position.unwrap();
         assert!(close(lat, 52.25720, 0.0001) && close(lon, 3.91937, 0.0001));
         assert_eq!(update.aircraft.altitude_ft, Some(38_000));
@@ -887,9 +934,16 @@ mod tests {
         let madrid = Some((40.42, -3.70));
         tracker.apply(&id, t, None);
         let update = tracker
-            .apply(&decode(&frame("8D40621D58C382D690C8AC2863A7")), t + 2_000, madrid)
+            .apply(
+                &decode(&frame("8D40621D58C382D690C8AC2863A7")),
+                t + 2_000,
+                madrid,
+            )
             .unwrap();
-        assert_eq!(update.aircraft.position_quality, Some(PositionQuality::Implausible));
+        assert_eq!(
+            update.aircraft.position_quality,
+            Some(PositionQuality::Implausible)
+        );
 
         // Frames that are not ADS-B do not create aircraft.
         let mut not_adsb = frame("8D4840D6202CC371C32CE0576098");

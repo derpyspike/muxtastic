@@ -93,7 +93,7 @@ impl MeshCoreChannel {
             .expect("AES-128 key is 16 bytes");
         let mut cipher = plain.to_vec();
         cipher.resize(plain.len().div_ceil(BLOCK) * BLOCK, 0);
-        for block in cipher.chunks_exact_mut(BLOCK) {
+        for block in cipher.as_chunks_mut::<BLOCK>().0 {
             aes.encrypt_block(block.into());
         }
         let mut hmac = <Hmac<Sha256> as Mac>::new_from_slice(&self.secret)
@@ -118,7 +118,7 @@ impl MeshCoreChannel {
         }
         let aes = <Aes128 as KeyInit>::new_from_slice(&self.secret[..16]).ok()?;
         let mut plain = cipher.to_vec();
-        for block in plain.chunks_exact_mut(BLOCK) {
+        for block in plain.as_chunks_mut::<BLOCK>().0 {
             aes.decrypt_block(block.into());
         }
         Some(plain)
@@ -185,7 +185,10 @@ impl MeshCoreKeys {
     /// The Public channel is always included.
     pub fn new(mut channels: Vec<MeshCoreChannel>, regions: Vec<MeshCoreRegion>) -> Self {
         let public = MeshCoreChannel::public();
-        if !channels.iter().any(|channel| channel.secret == public.secret) {
+        if !channels
+            .iter()
+            .any(|channel| channel.secret == public.secret)
+        {
             channels.insert(0, public);
         }
         Self { channels, regions }
@@ -248,7 +251,10 @@ fn group_text(plain: &[u8]) -> Option<(Option<u32>, String)> {
     }
     let timestamp = u32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]);
     let body = &plain[5..];
-    let end = body.iter().position(|byte| *byte == 0).unwrap_or(body.len());
+    let end = body
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(body.len());
     // Text comes straight off the air: keep its line breaks (normalised to
     // `\n`, which the chat shows as typed) and drop every other control
     // character, escape sequences included, before it reaches the UI.
@@ -328,7 +334,10 @@ mod tests {
     #[test]
     fn decrypts_public_and_hashtag_text() {
         let keys = MeshCoreKeys::new(vec![MeshCoreChannel::hashtag("#test")], Vec::new());
-        let public = seal(&MeshCoreChannel::public(), &text_plain(1_700_000_000, "Ana: hola"));
+        let public = seal(
+            &MeshCoreChannel::public(),
+            &text_plain(1_700_000_000, "Ana: hola"),
+        );
         let message = keys.decrypt_group(0x05, &public).expect("decrypt public");
         assert_eq!(message.channel, "Public");
         assert_eq!(message.timestamp, Some(1_700_000_000));
@@ -385,7 +394,10 @@ mod tests {
     fn matches_region_codes() {
         let keys = MeshCoreKeys::new(
             Vec::new(),
-            vec![MeshCoreRegion::named("madrid"), MeshCoreRegion::named("#es")],
+            vec![
+                MeshCoreRegion::named("madrid"),
+                MeshCoreRegion::named("#es"),
+            ],
         );
         let payload = b"some payload";
         let code = MeshCoreRegion::named("#es").transport_code(0x05, payload);
@@ -395,7 +407,10 @@ mod tests {
             MeshCoreRegion::named("#es").transport_code(0x04, payload),
             code
         );
-        assert_eq!(MeshCoreKeys::default().region_for(0x05, payload, code), None);
+        assert_eq!(
+            MeshCoreKeys::default().region_for(0x05, payload, code),
+            None
+        );
         assert_eq!(MeshCoreRegion::named("madrid").name, "#madrid");
     }
 

@@ -45,6 +45,9 @@ impl PartialEq for ExtraChannel {
 
 impl Eq for ExtraChannel {}
 
+// One per configured channel, so the size of the bigger key schedule is
+// not worth a heap allocation and a pointer hop on every decrypt.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 enum ChannelCipher {
     Aes128(Aes128),

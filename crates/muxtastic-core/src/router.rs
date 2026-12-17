@@ -728,7 +728,10 @@ mod tests {
                 .action
             };
             assert_eq!(route("127.0.0.1"), ClientAction::Xmodem(raw.clone()));
-            assert_eq!(route("::ffff:192.168.1.5"), ClientAction::Xmodem(raw.clone()));
+            assert_eq!(
+                route("::ffff:192.168.1.5"),
+                ClientAction::Xmodem(raw.clone())
+            );
             assert_eq!(route("192.168.2.5"), ClientAction::Blocked);
             assert_eq!(route("203.0.113.9"), ClientAction::Blocked);
         }

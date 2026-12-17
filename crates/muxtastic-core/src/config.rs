@@ -430,6 +430,9 @@ pub struct MqttBridgeConfig {
     pub password: String,
     pub uplink_enabled: bool,
     pub downlink_enabled: bool,
+    /// Publish regardless of OK to MQTT: neither the channel's
+    /// `uplink_enabled` (proxy relay) nor the sender's per-packet OK to MQTT
+    /// bit (all Meshtastic paths) is checked.
     pub ignore_ok_to_mqtt: bool,
     pub mqtt_username: String,
     pub root_topic: String,
@@ -817,7 +820,8 @@ adsb_raw_uplink = true
         let config: Config = toml::from_str("[adsb]\nreference_latitude = 52.3\n").unwrap();
         assert_eq!(config.adsb.reference(), None);
         let config: Config =
-            toml::from_str("[adsb]\nreference_latitude = 140.0\nreference_longitude = 1.0\n").unwrap();
+            toml::from_str("[adsb]\nreference_latitude = 140.0\nreference_longitude = 1.0\n")
+                .unwrap();
         assert_eq!(config.adsb.reference(), None);
     }
 }

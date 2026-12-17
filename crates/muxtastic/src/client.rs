@@ -290,7 +290,10 @@ fn forward_xmodem(
     match claim {
         Claim::Granted { cancel_first } => {
             if cancel_first {
-                info!(client = client_id, "cancelling an abandoned XModem transfer on the node");
+                info!(
+                    client = client_id,
+                    "cancelling an abandoned XModem transfer on the node"
+                );
                 state.queue_to_node(cancel_to_node().encode_to_vec());
             }
             if opens_transfer(frame) {

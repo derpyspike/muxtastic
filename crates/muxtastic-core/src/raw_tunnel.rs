@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use meshtastic::protobufs as pb;
 
 use crate::nexus::NexusDiagnostics;
+use crate::reticulum_announce::{decode_announce, ReticulumAnnounce};
 use crate::util::hex;
 
 pub const MAGIC: [u8; 4] = *b"JRAW";
@@ -320,6 +321,8 @@ pub struct ReticulumInfo {
     pub destination_hash: String,
     pub public_key: Option<Vec<u8>>,
     pub node_name: Option<String>,
+    /// What an announce says about its destination, checked like RNS does.
+    pub announce: Option<ReticulumAnnounce>,
 }
 
 pub fn reticulum_packet_type_name(packet_type: u8) -> &'static str {
@@ -387,20 +390,14 @@ pub fn parse_reticulum_frame(frame: &[u8]) -> Option<ReticulumInfo> {
     let data = &frame[offset..];
 
     let mut public_key = None;
-    let mut node_name = None;
+    let mut announce = None;
     if packet_type == 1 && data.len() >= 64 + 10 + 10 + 64 {
         public_key = Some(data[..64].to_vec());
         let with_ratchet = (flags & 0x20) != 0;
-        let app_at = 64 + 10 + 10 + 64 + if with_ratchet { 32 } else { 0 };
-        if let Some(app_data) = data.get(app_at..).filter(|bytes| !bytes.is_empty()) {
-            if let Ok(text) = std::str::from_utf8(app_data) {
-                let text = text.trim().trim_end_matches('\0');
-                if !text.is_empty() && text.chars().all(|ch| !ch.is_control()) {
-                    node_name = Some(text.to_owned());
-                }
-            }
-        }
+        let destination = &frame[offset - 1 - DST_LEN..offset - 1];
+        announce = decode_announce(destination, data, with_ratchet);
     }
+    let node_name = announce.as_ref().and_then(|announce| announce.name.clone());
 
     Some(ReticulumInfo {
         packet_type,
@@ -409,6 +406,7 @@ pub fn parse_reticulum_frame(frame: &[u8]) -> Option<ReticulumInfo> {
         destination_hash,
         public_key,
         node_name,
+        announce,
     })
 }
 
@@ -422,7 +420,13 @@ pub fn reticulum_packet_hash(frame: &[u8]) -> Option<[u8; 8]> {
     const TRANSPORT_ID_LEN: usize = 16;
     let (&flags, _) = frame.split_first()?;
     let header_type = (flags >> 6) & 0x01;
-    let rest = frame.get(2 + if header_type == 1 { TRANSPORT_ID_LEN } else { 0 }..)?;
+    let rest = frame.get(
+        2 + if header_type == 1 {
+            TRANSPORT_ID_LEN
+        } else {
+            0
+        }..,
+    )?;
     let mut hasher = Sha256::new();
     hasher.update([flags & 0x0F]);
     hasher.update(rest);
@@ -454,6 +458,13 @@ pub struct MeshCoreInfo {
     pub advert_position: Option<(i32, i32)>,
     /// Sender's clock when the advert was signed (Unix seconds).
     pub advert_timestamp: Option<u32>,
+    /// The advert's two reserved feature fields, when present and complete.
+    /// Stock MeshCore leaves both unset; ZephCore 1.19.1+ tags FEAT2.
+    pub advert_feat1: Option<u16>,
+    pub advert_feat2: Option<u16>,
+    /// Length of the advert's app data. At the 32-byte limit a long name
+    /// was cut by the sender.
+    pub advert_data_len: Option<usize>,
     pub trace: Option<MeshCoreTrace>,
     /// A node discovery request or response (CONTROL frame).
     pub discover: Option<MeshCoreDiscover>,
@@ -533,6 +544,45 @@ impl MeshCoreInfo {
             _ => None,
         }
     }
+    /// Whether an ADVERT's Ed25519 signature checks out: the sender's key
+    /// signs `public key || timestamp || app data` (app data capped at
+    /// 32 bytes), as MeshCore's `Mesh::onRecvPacket` and OxiMesh's
+    /// `verify_advert` check it. `None` for other frames or a payload too
+    /// short to hold a signature.
+    pub fn advert_signature_valid(&self, frame: &[u8]) -> Option<bool> {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        const HEAD: usize = 32 + 4;
+        const APP_AT: usize = HEAD + 64;
+        if self.payload_type != 0x04 {
+            return None;
+        }
+        let payload = self.payload(frame);
+        if payload.len() < APP_AT {
+            return None;
+        }
+        let app = &payload[APP_AT..payload.len().min(APP_AT + MESHCORE_ADVERT_DATA_MAX)];
+        let mut message = Vec::with_capacity(HEAD + app.len());
+        message.extend_from_slice(&payload[..HEAD]);
+        message.extend_from_slice(app);
+        let key: [u8; 32] = payload[..32].try_into().ok()?;
+        let Ok(key) = VerifyingKey::from_bytes(&key) else {
+            return Some(false);
+        };
+        let Ok(signature) = Signature::from_slice(&payload[HEAD..APP_AT]) else {
+            return Some(false);
+        };
+        Some(key.verify(&message, &signature).is_ok())
+    }
+
+    /// Hops this copy took: the number of hashes in its path (0 for a
+    /// copy heard straight from the sender). `None` for TRACE frames.
+    pub fn hop_count(&self) -> Option<usize> {
+        if self.trace.is_some() {
+            return None;
+        }
+        Some(self.path_hex.len() / (usize::from(self.path_hash_size.max(1)) * 2))
+    }
+
     /// The payload bytes of `frame`, the frame this info was parsed from.
     pub fn payload<'a>(&self, frame: &'a [u8]) -> &'a [u8] {
         frame.get(self.payload_at..).unwrap_or(&[])
@@ -589,6 +639,111 @@ pub fn meshcore_payload_name(payload: u8) -> &'static str {
         0x0B => "CONTROL",
         0x0F => "RAW_CUSTOM",
         _ => "UNKNOWN",
+    }
+}
+
+/// Most app data a MeshCore advert carries (`MAX_ADVERT_DATA_SIZE`).
+pub const MESHCORE_ADVERT_DATA_MAX: usize = 32;
+
+/// The firmware a MeshCore advert names in its FEAT2 field.
+///
+/// FEAT2 (app data flag `0x40`) is a little-endian `u16` that stock MeshCore
+/// leaves out. Three firmwares put a tag there: a marker in the low byte,
+/// a packed version in the high byte, each capping its last part at 7
+/// ("7 or later"). None of them send the major version.
+///
+/// - ZephCore 1.19.1+ (`zcAdvertTag()`, `helpers/AdvertDataHelpers.h`):
+///   `'Z'` (0x5A), `(minor << 3) | min(patch, 7)` of `1.minor.patch`.
+/// - OxiMesh's OxiCore (`firmware_tag()`, `oximesh-meshcore` repeater.rs):
+///   `'O'` (0x4F), the same layout for `0.minor.patch`.
+/// - Nexus JenCore (`advertTag()`, `JenCorePolicy.h`): `'J'` (0x4A),
+///   `(build / 100 << 3) | min(build % 100, 7)` of a Nexus build number
+///   (2.8.302: upstream patch 3, Nexus release 2).
+///
+/// All three are local, unofficial markers; any other FEAT2 value is none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirmwareTag {
+    ZephCore { minor: u8, patch: u8 },
+    OxiMesh { minor: u8, patch: u8 },
+    Nexus { patch: u8, release: u8 },
+}
+
+impl FirmwareTag {
+    pub const ZEPHCORE: u8 = b'Z';
+    pub const OXIMESH: u8 = b'O';
+    pub const NEXUS: u8 = b'J';
+
+    pub fn from_feat2(feat2: u16) -> Option<Self> {
+        let [low, high] = feat2.to_le_bytes();
+        let (upper, lower) = (high >> 3, high & 0x07);
+        match low {
+            Self::ZEPHCORE => Some(Self::ZephCore {
+                minor: upper,
+                patch: lower,
+            }),
+            Self::OXIMESH => Some(Self::OxiMesh {
+                minor: upper,
+                patch: lower,
+            }),
+            Self::NEXUS => Some(Self::Nexus {
+                patch: upper,
+                release: lower,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn firmware(self) -> &'static str {
+        match self {
+            Self::ZephCore { .. } => "ZephCore",
+            Self::OxiMesh { .. } => "OxiMesh",
+            Self::Nexus { .. } => "Nexus",
+        }
+    }
+
+    /// True when the last part is saturated and only says "7 or later".
+    pub fn capped(self) -> bool {
+        match self {
+            Self::ZephCore { patch, .. } | Self::OxiMesh { patch, .. } => patch == 7,
+            Self::Nexus { release, .. } => release == 7,
+        }
+    }
+
+    /// The version as the firmware writes it, with the major version the
+    /// tag leaves out filled in where the firmware has only one
+    /// (`1.19.1`, `0.2.0`, Nexus `build 302`); `+` when capped.
+    pub fn version(self) -> String {
+        let plus = if self.capped() { "+" } else { "" };
+        match self {
+            Self::ZephCore { minor, patch } => format!("1.{minor}.{patch}{plus}"),
+            Self::OxiMesh { minor, patch } => format!("0.{minor}.{patch}{plus}"),
+            Self::Nexus { patch, release } => {
+                format!(
+                    "build {}{plus}",
+                    u16::from(patch) * 100 + u16::from(release)
+                )
+            }
+        }
+    }
+
+    /// `ZephCore 1.19.1`, `OxiMesh 0.2.0`, `Nexus build 302`.
+    pub fn label(self) -> String {
+        format!("{} {}", self.firmware(), self.version())
+    }
+
+    /// How the high byte splits, e.g. `'Z' · 0x99 = minor 19, patch 1`.
+    pub fn explain(self, feat2: u16) -> String {
+        let [low, high] = feat2.to_le_bytes();
+        let parts = match self {
+            Self::ZephCore { minor, patch } | Self::OxiMesh { minor, patch } => {
+                format!("minor {minor}, patch {patch}")
+            }
+            Self::Nexus { patch, release } => {
+                format!("upstream patch {patch}, Nexus release {release}")
+            }
+        };
+        let plus = if self.capped() { " (or later)" } else { "" };
+        format!("'{}' · 0x{high:02X} = {parts}{plus}", char::from(low))
     }
 }
 
@@ -649,6 +804,9 @@ pub fn parse_meshcore_frame(frame: &[u8]) -> Option<MeshCoreInfo> {
     let mut payload_text = None;
     let mut advert_position = None;
     let mut advert_timestamp = None;
+    let mut advert_feat1 = None;
+    let mut advert_feat2 = None;
+    let mut advert_data_len = None;
     let mut trace = None;
     let mut discover = None;
 
@@ -700,9 +858,10 @@ pub fn parse_meshcore_frame(frame: &[u8]) -> Option<MeshCoreInfo> {
                 });
             }
             0x90 => {
-                let key = payload.get(6..).filter(|key| key.len() >= 8).map(|key| {
-                    key[..key.len().min(32)].to_vec()
-                });
+                let key = payload
+                    .get(6..)
+                    .filter(|key| key.len() >= 8)
+                    .map(|key| key[..key.len().min(32)].to_vec());
                 if let Some(key) = &key {
                     sender_hash = Some(hex(&key[..1]));
                 }
@@ -720,6 +879,7 @@ pub fn parse_meshcore_frame(frame: &[u8]) -> Option<MeshCoreInfo> {
         0x04 if payload.len() > ADVERT_APP_DATA_AT => {
             let flags = payload[ADVERT_APP_DATA_AT];
             node_type = Some(flags & 0x0F);
+            advert_data_len = Some(payload.len() - ADVERT_APP_DATA_AT);
             advert_timestamp = Some(u32::from_le_bytes([
                 payload[32],
                 payload[33],
@@ -736,10 +896,17 @@ pub fn parse_meshcore_frame(frame: &[u8]) -> Option<MeshCoreInfo> {
                 }
                 at += 8;
             }
+            let feature = |at: usize| {
+                payload
+                    .get(at..at + 2)
+                    .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+            };
             if flags & 0x20 != 0 {
+                advert_feat1 = feature(at);
                 at += 2;
             }
             if flags & 0x40 != 0 {
+                advert_feat2 = feature(at);
                 at += 2;
             }
             if flags & 0x80 != 0 && at < payload.len() {
@@ -780,6 +947,9 @@ pub fn parse_meshcore_frame(frame: &[u8]) -> Option<MeshCoreInfo> {
         payload_at,
         advert_position,
         advert_timestamp,
+        advert_feat1,
+        advert_feat2,
+        advert_data_len,
         trace,
         discover,
     })
@@ -1061,6 +1231,143 @@ mod tests {
         frame.extend_from_slice(b"No\x1b[31mde\0\n");
         let info = parse_meshcore_frame(&frame).expect("parse advert");
         assert_eq!(info.node_name.as_deref(), Some("No[31mde"));
+    }
+
+    /// App data from ZephCore's own test UNIT-ADVERT-003: a repeater
+    /// "HU-Test" at 47.5, 19.0 built with `setFeat2(zcAdvertTag(19, 1))`.
+    fn zephcore_advert(app_data_tail: &[u8]) -> Vec<u8> {
+        let mut frame = vec![(4 << 2) | 1, 0x00];
+        frame.extend_from_slice(&[0u8; 100]);
+        frame.push(0x02 | 0x10 | 0x40 | 0x80); // repeater, lat/lon, FEAT2, name
+        frame.extend_from_slice(&47_500_000i32.to_le_bytes());
+        frame.extend_from_slice(&19_000_000i32.to_le_bytes());
+        frame.extend_from_slice(app_data_tail);
+        frame
+    }
+
+    #[test]
+    fn meshcore_advert_reads_the_zephcore_feat2_tag() {
+        // ZephCore's test checks bytes[9] == 0x5A and bytes[10] == 0x99.
+        let frame = zephcore_advert(b"\x5a\x99HU-Test");
+        let info = parse_meshcore_frame(&frame).expect("parse advert");
+        assert_eq!(info.node_type, Some(2));
+        assert_eq!(info.advert_feat1, None);
+        assert_eq!(info.advert_feat2, Some(0x995A));
+        assert_eq!(info.node_name.as_deref(), Some("HU-Test"));
+        assert_eq!(info.advert_position, Some((47_500_000, 19_000_000)));
+        let tag = FirmwareTag::from_feat2(0x995A).unwrap();
+        assert_eq!(
+            tag,
+            FirmwareTag::ZephCore {
+                minor: 19,
+                patch: 1
+            }
+        );
+        assert_eq!(tag.label(), "ZephCore 1.19.1");
+        assert_eq!(tag.explain(0x995A), "'Z' · 0x99 = minor 19, patch 1");
+
+        // zcAdvertTag(19, 9) == 0x9F5A: the patch saturates at 7.
+        let capped = FirmwareTag::from_feat2(0x9F5A).unwrap();
+        assert!(capped.capped());
+        assert_eq!(capped.label(), "ZephCore 1.19.7+");
+
+        // Another low byte is no known tag.
+        assert_eq!(FirmwareTag::from_feat2(0x995B), None);
+        assert_eq!(FirmwareTag::from_feat2(0x0000), None);
+    }
+
+    #[test]
+    fn oximesh_and_nexus_tags_decode_from_their_own_test_values() {
+        // oximesh-meshcore repeater.rs: firmware_tag(2, 0) == 0x104F,
+        // firmware_tag(2, 9) == 0x174F.
+        let oxi = FirmwareTag::from_feat2(0x104F).unwrap();
+        assert_eq!(oxi, FirmwareTag::OxiMesh { minor: 2, patch: 0 });
+        assert_eq!(oxi.label(), "OxiMesh 0.2.0");
+        assert_eq!(
+            FirmwareTag::from_feat2(0x174F).unwrap().label(),
+            "OxiMesh 0.2.7+"
+        );
+
+        // Nexus test_jencore_policy: advertTag(302) == 0x1A4A,
+        // advertTag(105) == 0x0D4A, advertTag(2601) == 0xD14A, and
+        // advertTag(309) == advertTag(307) == 0x1F4A.
+        let nexus = FirmwareTag::from_feat2(0x1A4A).unwrap();
+        assert_eq!(
+            nexus,
+            FirmwareTag::Nexus {
+                patch: 3,
+                release: 2
+            }
+        );
+        assert_eq!(nexus.label(), "Nexus build 302");
+        assert_eq!(
+            nexus.explain(0x1A4A),
+            "'J' · 0x1A = upstream patch 3, Nexus release 2"
+        );
+        assert_eq!(
+            FirmwareTag::from_feat2(0x0D4A).unwrap().version(),
+            "build 105"
+        );
+        assert_eq!(
+            FirmwareTag::from_feat2(0xD14A).unwrap().version(),
+            "build 2601"
+        );
+        assert_eq!(
+            FirmwareTag::from_feat2(0x1F4A).unwrap().version(),
+            "build 307+"
+        );
+    }
+
+    /// A flood advert signed by the seed's key, as MeshCore builds one.
+    fn signed_advert(seed: [u8; 32], app_data: &[u8], path: &[u8]) -> Vec<u8> {
+        use ed25519_dalek::{Signer, SigningKey};
+        let signer = SigningKey::from_bytes(&seed);
+        let key = signer.verifying_key().to_bytes();
+        let timestamp = 1_765_000_000u32.to_le_bytes();
+        let mut message = key.to_vec();
+        message.extend_from_slice(&timestamp);
+        message.extend_from_slice(app_data);
+        let mut frame = vec![(4 << 2) | 1, path.len() as u8];
+        frame.extend_from_slice(path);
+        frame.extend_from_slice(&key);
+        frame.extend_from_slice(&timestamp);
+        frame.extend_from_slice(&signer.sign(&message).to_bytes());
+        frame.extend_from_slice(app_data);
+        frame
+    }
+
+    #[test]
+    fn meshcore_advert_signatures_are_checked() {
+        let frame = signed_advert([9; 32], b"\x82Signed Rep", &[0xaa, 0xbb]);
+        let info = parse_meshcore_frame(&frame).unwrap();
+        assert_eq!(info.advert_signature_valid(&frame), Some(true));
+        assert_eq!(info.hop_count(), Some(2));
+        assert_eq!(info.advert_data_len, Some(11));
+
+        // One changed letter in the name: the signature no longer fits.
+        let mut forged = frame.clone();
+        *forged.last_mut().unwrap() ^= 0x01;
+        let info = parse_meshcore_frame(&forged).unwrap();
+        assert_eq!(info.advert_signature_valid(&forged), Some(false));
+
+        // The path is not signed: relaying never breaks the signature.
+        let direct = signed_advert([9; 32], b"\x82Signed Rep", &[]);
+        let info = parse_meshcore_frame(&direct).unwrap();
+        assert_eq!(info.advert_signature_valid(&direct), Some(true));
+        assert_eq!(info.hop_count(), Some(0));
+
+        // Not an advert, or too short to carry a signature: no verdict.
+        let text = [(2 << 2) | 1, 0x00, 0x11, 0x22, 0x33];
+        let info = parse_meshcore_frame(&text).unwrap();
+        assert_eq!(info.advert_signature_valid(&text), None);
+    }
+
+    #[test]
+    fn meshcore_advert_ignores_a_truncated_feature_field() {
+        // FEAT2 flag set but only one byte left: no value, no name, no panic.
+        let info = parse_meshcore_frame(&zephcore_advert(b"\x5a")).expect("parse advert");
+        assert_eq!(info.advert_feat2, None);
+        assert_eq!(info.node_name, None);
     }
 
     #[test]

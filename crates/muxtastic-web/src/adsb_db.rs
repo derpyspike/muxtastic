@@ -119,7 +119,11 @@ pub(crate) fn apply_batch(
     if leftover > 0 || entries.is_empty() {
         // A batch that is not a whole number of entries: keep the bytes so
         // the bad batch is visible.
-        let stray = if entries.is_empty() { raw.frame.len() } else { leftover };
+        let stray = if entries.is_empty() {
+            raw.frame.len()
+        } else {
+            leftover
+        };
         let bytes = raw.frame[raw.frame.len() - stray..].to_vec();
         connection
             .prepare_cached(
@@ -141,7 +145,11 @@ pub(crate) fn apply_batch(
         .recent
         .retain(|_, (seen, _, _)| now_ms.saturating_sub(*seen) < DUPLICATE_MS);
     let receiver = receiver_position(connection, raw.gateway)?.or(state.reference);
-    let newest_offset = entries.iter().map(|entry| entry.offset_ms).max().unwrap_or(0);
+    let newest_offset = entries
+        .iter()
+        .map(|entry| entry.offset_ms)
+        .max()
+        .unwrap_or(0);
     let mut feed = Vec::with_capacity(entries.len());
 
     for entry in entries {
@@ -153,7 +161,9 @@ pub(crate) fn apply_batch(
             .get(&entry.frame)
             .is_some_and(|(_, gateway, path)| (*gateway, *path) != (raw.gateway, source));
         if !duplicate {
-            state.recent.insert(entry.frame, (frame_ms, raw.gateway, source));
+            state
+                .recent
+                .insert(entry.frame, (frame_ms, raw.gateway, source));
         }
 
         let status = if decoded.crc_error {
@@ -202,7 +212,13 @@ pub(crate) fn apply_batch(
         let Some(update) = state.tracker.apply(&decoded, frame_ms, receiver) else {
             continue;
         };
-        store_aircraft(connection, &update.aircraft, frame_ms, raw.gateway, entry.rssi)?;
+        store_aircraft(
+            connection,
+            &update.aircraft,
+            frame_ms,
+            raw.gateway,
+            entry.rssi,
+        )?;
         if update.new_position {
             if let Some((latitude, longitude)) = update.aircraft.position {
                 connection
@@ -216,7 +232,10 @@ pub(crate) fn apply_batch(
                         latitude,
                         longitude,
                         update.aircraft.altitude_ft,
-                        update.aircraft.position_quality.map(PositionQuality::as_str),
+                        update
+                            .aircraft
+                            .position_quality
+                            .map(PositionQuality::as_str),
                     ])?;
             }
         }
@@ -227,7 +246,9 @@ pub(crate) fn apply_batch(
 fn receiver_position(connection: &Connection, gateway: u32) -> Result<Option<(f64, f64)>> {
     let row: Option<(Option<i64>, Option<i64>)> = connection
         .prepare_cached("SELECT latitude_i, longitude_i FROM nodes WHERE num = ?1")?
-        .query_row(params![i64::from(gateway)], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_row(params![i64::from(gateway)], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()?;
     Ok(match row {
         Some((Some(lat), Some(lon))) if lat != 0 || lon != 0 => {
@@ -245,7 +266,9 @@ fn store_aircraft(
     rssi: i8,
 ) -> Result<()> {
     let seen = (frame_ms / 1000) as i64;
-    let position_at = aircraft.position.map(|_| (aircraft.position_ms / 1000) as i64);
+    let position_at = aircraft
+        .position
+        .map(|_| (aircraft.position_ms / 1000) as i64);
     // The tracker forgets an aircraft after ten quiet minutes and starts
     // with nothing after a restart, so empty values keep what is stored.
     connection
@@ -317,7 +340,11 @@ fn summarize(decoded: &Decoded) -> String {
         Message::Identification { callsign, category } => {
             format!("{address} ident {callsign} (cat {category})")
         }
-        Message::AirbornePosition { altitude_ft, gnss, cpr } => format!(
+        Message::AirbornePosition {
+            altitude_ft,
+            gnss,
+            cpr,
+        } => format!(
             "{address} position {} {} {}",
             altitude_ft.map_or("alt ?".into(), |alt| format!("{alt} ft")),
             if *gnss { "GNSS" } else { "baro" },
@@ -451,7 +478,15 @@ pub(crate) fn query_aircraft(connection: &Connection, since: i64) -> Result<Vec<
         plane.trail = trail
             .query_map(
                 params![icao, position_at - TRAIL_SECS, TRAIL_POINTS as i64],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
     }
@@ -493,7 +528,9 @@ pub(crate) fn query_frames(
                 source: row.get(3)?,
                 rssi: row.get(4)?,
                 df: row.get(5)?,
-                icao: row.get::<_, Option<i64>>(6)?.map(|icao| adsb::icao_hex(icao as u32)),
+                icao: row
+                    .get::<_, Option<i64>>(6)?
+                    .map(|icao| adsb::icao_hex(icao as u32)),
                 type_code: row.get(7)?,
                 hex: frame.iter().map(|byte| format!("{byte:02X}")).collect(),
                 status: row.get(9)?,
@@ -519,7 +556,9 @@ pub struct AdsbStats {
 
 pub(crate) fn query_stats(connection: &Connection, now: i64) -> Result<AdsbStats> {
     let count = |sql: &str, since: i64| -> Result<i64> {
-        Ok(connection.prepare_cached(sql)?.query_row(params![since], |row| row.get(0))?)
+        Ok(connection
+            .prepare_cached(sql)?
+            .query_row(params![since], |row| row.get(0))?)
     };
     let day = now - 86_400;
     let hour = now - 3_600;
@@ -576,8 +615,10 @@ pub(crate) fn cleanup(
     }
     if days > 0 {
         let cutoff = now.saturating_sub(days.saturating_mul(86_400).min(i64::MAX as u64) as i64);
-        removed += connection
-            .execute("DELETE FROM adsb_aircraft WHERE last_seen < ?1", params![cutoff])?;
+        removed += connection.execute(
+            "DELETE FROM adsb_aircraft WHERE last_seen < ?1",
+            params![cutoff],
+        )?;
     }
     Ok(removed)
 }

@@ -17,3 +17,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net"] }
 tracing = "0.1"
+
+[dev-dependencies]
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }

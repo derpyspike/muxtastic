@@ -40,7 +40,11 @@ App N ─┘                  Rust/Tokio
 - SQLite history and dashboard: Stats, Chat, Nodes, Packets, Channels, Raw,
   Receptions, Traces, Sources
 - Packet and node family switches for Meshtastic, MeshCore and Reticulum
-- MeshCore/Reticulum advert tracking and repeated-reception counts in Chat
+- MeshCore/Reticulum advert tracking (signature checks, clock, interval, closest hops, ZephCore/OxiMesh/Nexus firmware tags) and repeated-reception counts in Chat
+- Meshtastic 2.8+ NodeID detection (NodeNum = CRC-32 of the public key), renumbered nodes and shared keys, with stats and a duplicate-keys panel
+- OK to MQTT flag per packet and per node (from its last flagged packet), with filters and stats
+- Reticulum announces decoded for well-known destinations (LXMF, Nomad
+  Network, LXST, interface discovery, transport) with signature checks
 - MeshCore group-text decryption (Public, hashtag and private channels), paths
   with repeater names, and region names for region-scoped packets
 - Map of Meshtastic and MeshCore nodes
@@ -53,6 +57,16 @@ App N ─┘                  Rust/Tokio
 - XModem file transfers between an app and the node, one app at a time
 - ADS-B from OxiMesh nodes (`SETADSB`, JRAW type 3): Aircraft tab, planes on
   the map, ADS-B stats, an optional AVR (dump1090 raw) feed and MQTT topic
+- Telemetry tab: channel use, airtime, noise floor, heap, uptime, battery,
+  queue, packet counters and sensors from the sources and every node heard,
+  charted with reboots marked, and the latest values on each Sources card
+  (Sources, Routers, the sources' Favorites, or all nodes)
+- Nexus tab: answers to Nexus, OxiMesh and Nexus 2.7 commands (TELEMETRY, RT,
+  RSSI, STATS, …) and ping-bot pongs, matched to their commands, with battery,
+  sensors, INA and link values charted over time
+- Colour themes: Catppuccin (all four flavours), Tokyo Night, Dracula, Nord,
+  Gruvbox, One Dark, Rosé Pine, Kanagawa, Everforest and Solarized, light
+  and dark, or Auto to follow the system
 
 ## Quick start
 
@@ -196,7 +210,7 @@ cargo fmt --all --check
 
 ## Releases
 
-Push a tag that matches the Cargo version (`v0.4.0` for `0.4.0`), then run
+Push a tag that matches the Cargo version (`v0.5.0` for `0.5.0`), then run
 **Actions → Release → Run workflow** with that tag. The workflow checks out the
 tag, refuses a tag/version mismatch, runs the tests, and builds Linux x86_64,
 ARM64 and ARMv7 archives with checksums via [`.github/workflows/release.yml`](.github/workflows/release.yml).

@@ -118,6 +118,155 @@ Chat, Nodes, Channels, Receptions and the raw Meshtastic feed with the extra
 channel name and a `decrypted` marker. The Mesh Stats page has a separate
 `Decrypted` count.
 
+## Meshtastic NodeIDs
+
+Meshtastic 2.8 makes a node's NodeNum the CRC-32 of its public key
+(`crc32Buffer(public_key)` in `NodeDB.cpp`, standard CRC-32 as zlib's
+`crc32`); older firmware took it from the MAC address. A node that
+upgrades therefore changes its number. The Meshtastic node list shows:
+
+- a **NodeID** column: **2.8+** (green) when `num == crc32(public_key)`,
+  **legacy** when the key is known but the number is not derived from it,
+  "—" without a key. A legacy number matches by chance once in 2³² keys;
+- **renumbered** nodes: when the same key is heard under exactly one old
+  number and its crc32 number, the old row says "→ !new" and the new one
+  "was !old";
+- 🔴 **shared keys**: any other set of NodeNums using one key (no crc32
+  number among them, or several old ones) gets "⚠ key shared ×n". That is a
+  copied key or cloned config: PKI and direct messages cannot tell those
+  nodes apart;
+- a **NodeID filter** (2.8+, legacy, no key, renumbered, shared keys) and a
+  stats line for the listed nodes and for those heard in the last 7 days:
+  counts, the 2.8+ share of the nodes with a known key, renumbered nodes and
+  shared keys. The stats follow every other filter, so picking a hardware
+  model or role shows its 2.8 adoption.
+
+`/api/nodes` and `/api/nodes/{num}` return `key_num` (crc32 of the key),
+`id_kind` (`2.8`, `legacy`, `unknown`), `key_twins` (other NodeNums with
+the same key; left out when there are none) and `key_shared` (left out
+unless true).
+
+On 2026-12-16 the live database held 3,419 Meshtastic nodes: 772 on a 2.8+
+NodeID, 2,389 legacy, 258 without a key; 52 keys showed one node under its
+old and its 2.8+ number, and 22 keys were shared by NodeNums that are not
+such a pair (one of them by 11).
+
+### Duplicate keys
+
+Above the node table, a **Duplicate keys** panel (closed by default; the
+red "shared keys" count in the stats line opens it) lists every shared key
+as a card, biggest group first, over all nodes whatever the filters: the
+key, how many NodeNums use it and how many were heard in the last 7 days,
+their hardware ("all XIAO_NRF52_KIT" when it is one board), and the NodeNum
+2.8 would give them all (crc32 of the key), in red, since they would clash
+there. Each member row (name, ID, hardware, role, last heard, gateways,
+position, OK to MQTT) opens the node. It is built from `/api/nodes`
+(`public_key`, `key_shared`, `key_num`); there is no extra endpoint.
+
+## OK to MQTT
+
+A Meshtastic sender says whether gateways may upload its packets to MQTT:
+bit 0 of the `Data` bitfield, set from its `config_ok_to_mqtt`. Firmware
+gateways skip another node's packet on a public broker when the bit is
+clear or the bitfield is missing (`MQTT::onSend`); their own packets and
+private brokers are exempt. The bit sits inside the encrypted payload, so
+it is only known for packets that were decoded, by the node or by
+Muxtastic's [extra channels](#extra-channel-decryption).
+
+- `packets.ok_to_mqtt` (schema v24): `1` OK, `0` not OK, `-1` no bitfield,
+  NULL when the packet stayed encrypted or came from an app (the node adds
+  the bitfield when it sends). A connected node hands its app its *own*
+  packets (telemetry above all) before `perhapsEncode` adds the bitfield,
+  so a missing bitfield on a packet from the node that delivered it is
+  NULL too, not "no flag". The packet lists show ✓ / ✗ / "no flag" /
+  "?", amber when a packet without the flag still came through MQTT, and
+  `/api/packets?ok_to_mqtt=yes|no|unset|unknown` filters on it.
+- `nodes.ok_to_mqtt`, `ok_to_mqtt_at`, `ok_to_mqtt_changes`: the node's
+  setting from the **last packet it sent that carries the flag**, when,
+  and how often it flipped between packets. NodeInfo replies (`request_id`
+  set) do not count: a 2.8 relay answers NodeInfo requests from its cache
+  in the target's name and puts its own setting in the reply
+  (`TrafficManagementModule`). Packets without a bitfield do not count
+  either. An older packet arriving late does not overwrite a newer one.
+- The Meshtastic node list has a **MQTT ok** column (✓ OK, ✗ not OK, —
+  unknown, ↺n when it changed), a filter (OK, not OK, unknown, changed), an
+  "OK to MQTT x%" part in the stats line, and the node dialog shows it with
+  each sent packet's flag.
+
+The v24 upgrade replays the Meshtastic raw frames still within retention
+(they keep the decoded packet), so the flags of the last
+`web.retention_days` are filled in; older packets stay unknown.
+
+On a copy of the live database (2026-12-16, 129,418 packets over 7 days)
+the upgrade took 2.3 s and found 40,108 packets OK to MQTT, 22,470 not OK,
+2,170 without a bitfield (mostly positions from older firmware) and 64,672
+unknown (still encrypted, or a node's own packets). Per node: 1,468 OK,
+825 not OK, 1,138 unknown, 25 that changed the setting. An independent
+recount from the raw frames agreed on every packet and node.
+
+## MeshCore adverts
+
+A MeshCore advert carries the node's public key, its clock, an Ed25519
+signature and up to 32 bytes of app data: type (1 companion, 2 repeater,
+3 room server, 4 sensor), position, FEAT1, FEAT2 and name. Muxtastic checks
+the signature (the key signs `key ‖ timestamp ‖ app data`, as MeshCore and
+OxiMesh verify it) and only lets adverts that check out change a node. The
+others are counted as "⚠ n invalid adverts" in red on the node, and the frame
+details show "signature: INVALID". Measured on 2026-12-16: 2,402 of 2,403
+stored adverts verified; the one that did not was junk (key and clock all
+`0x11` bytes, 17 hops).
+
+Copies of one advert (same packet hash) count once. For each node the
+MeshCore list shows, from its valid adverts:
+
+| Column | What it is |
+|---|---|
+| Clock | The node's clock in its newest advert minus when a gateway first heard it. Amber past 5 minutes, red past a day; "↶n" counts new adverts signed earlier than the one before (a clock reset). |
+| Adverts | Distinct adverts heard and the average time between them; "n stale" counts late copies of an older advert that arrived after a newer one (they change nothing). |
+| Closest | Fewest hops any copy took to reach a gateway; 0 means a gateway hears it directly. |
+| Hash | Path hash size (1, 2 or 3 bytes) of the newest flood advert; a zero-hop advert does not say. |
+| Region | Region scope of the newest advert: the configured region whose key matches, or the scope code. |
+
+The name gets "✂" when the newest advert used all 32 bytes, so the sender
+cut a longer name, and the position "moved n×" when adverts gave a different
+position from the one before. A node type MeshCore does not define is shown
+in red. Sensors (type 4) get their own colour on the map.
+
+These are running counts on the node row (schema v23): the raw frames they
+come from expire after `web.retention_days`. The upgrade replays the adverts
+still stored and keeps names and positions it cannot re-check.
+
+## Firmware advert tags
+
+MeshCore adverts have two optional 2-byte fields, FEAT1 (flag `0x20`) and
+FEAT2 (flag `0x40`), that stock firmware leaves out. Three firmwares put a
+tag in FEAT2: a little-endian `u16` with a marker in the low byte and a
+packed version in the high byte. None of them uses FEAT1.
+
+| Firmware | Marker | High byte | Example |
+|---|---|---|---|
+| [ZephCore](https://github.com/liquidraver/ZephCore) 1.19.1+ | `'Z'` `0x5A` | `(minor << 3) \| min(patch, 7)` of `1.minor.patch` | 1.19.1 = `0x995A` |
+| OxiMesh (OxiCore) | `'O'` `0x4F` | `(minor << 3) \| min(patch, 7)` of `0.minor.patch` | 0.2.0 = `0x104F` |
+| Nexus (JenCore) | `'J'` `0x4A` | `(build / 100 << 3) \| min(build % 100, 7)` of the Nexus build | 2.8.302 = `0x1A4A` |
+
+None of the tags carries the major version: Muxtastic fills in 1 for
+ZephCore and 0 for OxiMesh, and shows Nexus as `build 302`. The last part
+stops at 7, so a version ending in `+` means 7 or later. ZephCore enables its
+tag by default (`CONFIG_ZEPHCORE_ADVERT_TAG`); OxiMesh and Nexus switch theirs
+with `JC ADVTAG ON/OFF` and `JENCORE ADVTAG ON/OFF`.
+
+The MeshCore Nodes list shows FEAT1 and FEAT2 as sent with how they decode
+("not a known firmware tag" for other values), and a Firmware column; the map
+popup and the frame details show the same. `/api/jraw-nodes` and the raw frame
+API return `advert_feat1`, `advert_feat2`, the decoded `firmware` and
+`feat2_decoded`. A node's fields follow its latest advert, so a node reflashed
+to stock MeshCore loses them with its next advert.
+
+These tags are unofficial markers (ZephCore calls its own temporary), and
+nothing stops other firmware from sending the same bytes: they say what the
+advert claims, not a verified fact (Muxtastic does not check advert
+signatures yet).
+
 ## MeshCore channels and regions
 
 MeshCore frames arrive through the Nexus `JRAW` tunnel (type 1). Group messages
@@ -305,19 +454,207 @@ text (`*8D…;`), the dump1090 raw format, for tar1090/readsb
 publishes batches to `adsb/{region}/!{gateway}` with `adsb_raw_uplink`; the
 MQTT source reads `adsb/#`.
 
+## Telemetry
+
+Everything nodes report about themselves is kept in the `telemetry` table
+(`muxtastic-web/src/telemetry_db.rs`), one row per report, with exactly the
+fields the node sent as JSON:
+
+- **TELEMETRY_APP packets** of every kind: device metrics, LocalStats,
+  environment, power, air quality, health, host and traffic-management stats.
+  They come from every node heard over the radio or MQTT. A packet heard by
+  several gateways is stored once (unique `node_num, packet_id, kind`). A
+  payload that does not decode is kept as kind `invalid` with its bytes.
+- **What a source tells its app** outside packets, recorded only from the
+  physical link: the TX queue (`QueueStatus`, kind `queue`), `MyInfo` (reboot
+  count, node DB size; `myinfo`) and `DeviceMetadata` (firmware, role,
+  hardware; `metadata`). A queue answer to one sent packet
+  (`mesh_packet_id ≠ 0`) is not the periodic status and is skipped.
+
+What the sources actually send (measured 2026-12-11 on firmware
+`2.8.x-Mx0.4.0`):
+
+- Stock firmware sends **device metrics to its app every 60 s** (battery,
+  voltage, channel utilisation, airtime TX, uptime) and **LocalStats every
+  15 minutes**. LocalStats has heap total/free, noise floor, packets
+  TX/RX/RX bad/dupes, relays and relays cancelled, TX dropped, and online/total
+  nodes. Battery 101 % means external power and is shown as 🔌.
+  When the battery pin says 101 % and the node reports INA channel 1 (power
+  telemetry `ch1_voltage`/`ch1_current`), the Battery column shows INA 1 with
+  "pin 101 %" below it: some nodes (solar sites, often 2S) run their
+  battery through the INA, so the pin says nothing about it. The
+  `0.00 V`/`-0.00 V` printed with 101 % is no reading and is not shown.
+- The node answers the mux's heartbeat with its **TX queue** status (16/16 on
+  stock, 1/1 on OxiMesh).
+- **OxiMesh (`-Oxi_`) firmware sends no telemetry to its app**: no device
+  metrics and no LocalStats, so for those nodes only the queue, node info and
+  firmware are known.
+
+The **Telemetry** tab lists the **Sources**, the **Routers** (role Router,
+Router client or Router late; Repeater is left out, since the Meshtastic
+"repeaters" heard here are MeshCore repeaters JenCore turned into contacts),
+the **Favorites**, or **All nodes**, with their firmware,
+newest channel utilisation, airtime TX, noise floor, heap, uptime,
+battery/voltage, queue, RX-bad share since boot, sensor summary and last
+report. Firmware comes from the `DeviceMetadata` a source sends when the mux
+connects, so only sources have it: other nodes never send theirs in the clear
+(map reports would carry it, but none have been seen). Firmware and node info
+stay listed however long ago they arrived, as long as the node reported
+something else within the list's 7 days. A row opens
+that node's charts over the same range picker as Mesh Stats:
+
+- channel utilisation and airtime TX, noise floor, heap, nodes online/in node
+  DB, battery, voltage, uptime, TX queue, temperature, humidity and pressure;
+- packet counters as **growth per bucket**, because the raw counters only grow
+  until a reboot;
+- every other field a node sent gets a chart per kind, so nothing is hidden.
+
+Points closer than 30 minutes are joined, so a longer silence shows as a gap.
+**Reboots** are found where the uptime goes back by more than 2 minutes, and
+are drawn as red dashed lines. Growth is never counted across a reboot.
+Implausible values are stored as sent and shown in red with the reason:
+channel use or airtime outside 0–100 %, more heap free than total, a noise
+floor outside -160–0 dBm, battery above 101, impossible temperatures,
+humidity or pressure, and NaN. A source silent for over 5 minutes is marked
+stale.
+
+**Favorites** are the nodes a source marks as favorite (schema v25,
+`source_favorites`). A source sends its whole node DB, `is_favorite` included,
+each time the mux connects; an app that sets or removes a favorite through the
+mux (`set_favorite_node` / `remove_favorite_node` admin to its own node)
+changes it at once. `source_node_dumps` keeps when each source last began its
+node DB, so a node missing from the newest one no longer counts. Each favorite
+shows a ★ with the sources that marked it. A favorite changed on the node
+itself, not through the mux, shows only after the next connect. Favorites that
+reported no telemetry in the last 7 days are not listed.
+
+Each physical source card on the **Sources** tab shows the same newest values
+and a button to its charts.
+
+When the mux connects, it replays its saved copy of the node's info to apps.
+That copy now picks up every device-metrics packet, so apps see current
+uptime and channel use. Before this, they saw the values from when the mux
+connected to the node.
+
+Telemetry expires with `web.retention_days`, like the packet history.
+
+
+## Nexus
+
+The **Nexus** tab reads the answers Nexus and OxiMesh nodes send to
+`/nexus`, `/jt`, `/jent` and `/jentastic` commands (with `-device`, `-node`,
+`-mac`, `-group`, `-local` or nothing). Commands and answers are channel
+broadcasts (`TEXT_MESSAGE_APP`, the answer on the command's channel with
+`reply_id` = the command's packet id), so Muxtastic hears both on every
+channel it can decrypt. Nothing is stored twice: the stored text messages are
+parsed when the tab asks (`muxtastic-core/src/nexus_reply.rs`,
+`muxtastic-web/src/nexus_db.rs`; a week is ~8,000 messages and ~90 ms), so a
+better parser applies to everything already heard. Schema v26 adds
+`messages.reply_id`, filled back from the Meshtastic raw frames on upgrade.
+
+What a reply looks like:
+
+| Firmware | Example first line | Status mark |
+|---|---|---|
+| Nexus 2.8 | `🟢 JT RT:` | 🔒 trusted key, 🟢 valid signature, 🟠 failed, 🔴 unsigned (of the *command*) |
+| OxiMesh | `🔒 OM TELEMETRY:` | same |
+| Nexus 2.7 | `Nexus TELEMETRY:` | none |
+| Ping bots | `PUEBLO` over an RSSI body (`📡 Hops:3/5 …`) | none |
+
+Long answers come in pages (`P1: …`, `P2: …`) cut at byte boundaries; they
+are joined in order and pages that never arrived are named in red.
+
+**Matching.** A reply belongs to the command its `reply_id` names (a `-device`
+command only takes its target's answer). Without one, it goes to the newest
+command on the same channel in the last 90 s it could answer, as the Jentastic
+app does; a page without one goes where its sender's last answer went.
+Unscoped commands (`/jent RT`) are also answered by the node the app sent them
+through, so the sender counts as an answer too. The rest is listed as replies
+without a command (notices like `Nexus: Unknown command`, answers to commands
+heard before the history starts) or as pongs.
+
+**Values read**, newest per node in the table and over time in the charts
+(series keys are `kind.field`, e.g. `rt.voltage`, `telemetry.voltage`,
+`pong_heard.rssi`, so RT's uptime in days with two decimals never meets
+UPTIME's seconds):
+
+- TELEMETRY: channel utilisation, airtime TX, battery voltage and %, INA
+  channels 1–3 (V, mA), temperature, humidity, pressure, lux, UV.
+- RT: the same device values plus chip temperature and uptime, and how the
+  node heard the command: hops used/hop start, relay, RSSI, SNR, frequency
+  error.
+- RSSI and pongs: hops, relay, RSSI, SNR, Δf, coding rate, OK to MQTT
+  (`OM:` there is the OK to MQTT bit, not the OxiMesh tag), MQTT/UDP/PKI and
+  the signature verdict.
+- STATS (TX, RX, bad, dupes, relayed, cancelled, dropped, noise floor),
+  UPTIME, VERSION and INFO (version, role). Everything else is shown as text.
+
+Battery 101 % is external power (🔌); the `0.00V`/`-0.00V` printed with it is
+no reading and is left out, a real voltage on USB is kept. With the pin at
+101 % and INA channel 1 reported, the Battery column shows INA 1 instead (the
+battery runs through the INA on those nodes), and the battery voltage chart
+draws INA 1 next to the pin. A sensor prints 0
+for what it does not measure (a BMP280 has no humidity; T, H and P all 0 means
+no sensor at all), so an exact 0 there shows as "not measured" instead of a
+value. Implausible values (pressure outside 300–1100 hPa, humidity outside
+0–100 %, temperatures outside −40–85 °C, …) are kept and shown in red.
+
+Below the charts, **Commands and replies** lists each command with every
+answer (who, firmware, mark, how many seconds later, the text as sent), for
+the selected node or all nodes, filtered by answered, unanswered, replies
+without a command, or pongs. The API is `/api/nexus/overview?max_age=` (nodes,
+the newest 300 exchanges, counts) and `/api/nexus/series?node=&range=` (the
+same shape as `/api/telemetry/series`).
+
+## Themes
+
+The 🎨 picker in the header switches the colour theme. The choice is saved
+in the browser (`localStorage`, key `muxtastic.theme`), so each browser
+keeps its own; nothing is stored on the server.
+
+- **Auto** (the default) follows the system: Catppuccin Mocha when it is
+  dark, Catppuccin Latte when it is light, and switches live.
+- **Dark:** Catppuccin Mocha (the original Muxtastic look, unchanged),
+  Macchiato, Frappé, Tokyo Night, Tokyo Night Storm, Dracula, Nord, Gruvbox
+  Dark, One Dark, Rosé Pine, Kanagawa, Everforest, Solarized Dark.
+- **Light:** Catppuccin Latte, Tokyo Night Day, Gruvbox Light, Solarized
+  Light, Rosé Pine Dawn.
+
+Themes live in `static/themes.js`, loaded in `<head>` so a page never
+flashes the wrong theme. Each fills the 26 Catppuccin palette slots from
+its published palette; a slot the theme has no colour for is a mix of two
+of its own colours. Charts, pies and signal tracks use `var(--slot)` and
+follow a switch by themselves; the map draws on a canvas, so it redraws.
+
+Readability is enforced when a theme is applied: text, muted text and the
+red of bad values reach 4.5:1 against every background, the other accents
+3:1. A colour that falls short is lightened (dark themes) or darkened
+(light themes) so its hue stays, and red stays red. Catppuccin Mocha,
+Macchiato, Frappé, Tokyo Night (+ Storm), Dracula, Rosé Pine, Kanagawa and
+Everforest pass untouched; the light themes and Nord, Gruvbox Dark, One
+Dark and Solarized Dark get small shifts. `muxtasticThemes.report()` in the
+browser console lists every change.
+
+Node badges keep their node colour, and aircraft keep fixed colours (they
+sit on the map tiles, which come from `web.map_tile_url` whatever the
+theme).
+
 ## Connected node header
 
-The header shows one card per physical node, to the right of the Muxtastic
-brand and left of the status pills, with:
+The header row holds the Muxtastic brand on the left and the status pills,
+theme picker and live toggle on the right. Below it, one compact chip per
+physical node, with:
 
 - the short-name badge, coloured with the last 24 bits of the node number as
   RGB (the same scheme Meshtastic uses), with black/white contrast chosen from
   the colour luminance;
 - the node long name;
-- a `connected`, `waiting for node info` or `offline` state pill.
+- a green dot when connected; `waiting for node info` (amber) or `offline`
+  (red, with a red chip border) spelled out otherwise.
 
-The node cards stay on one horizontally scrollable row; long names truncate with
-the full name in a tooltip. Full details (instance/port, firmware, PlatformIO
+The chips wrap onto more rows instead of scrolling, so every node stays
+visible however many there are; long names truncate with the full name and
+state in a tooltip. Full details (instance/port, firmware, PlatformIO
 environment, hardware model, LoRa settings and region) are available in the
 Sources tab. With a multi-node
 `[[nodes]]` config there is one card per node in that row; the SQLite history
@@ -389,9 +726,17 @@ no local node, so the row is hidden.
   dropped.
 - **Nodes** — a family switch for Meshtastic, MeshCore and Reticulum; MeshCore
   and Reticulum lists come from stored JRAW adverts and sort by any column.
+  Reticulum nodes are destinations: the type column names the destination
+  type of a known announce (LXMF delivery, Nomad Network node, …), and a red
+  "⚠ n invalid announces" counts announces RNS would reject.
   MeshCore nodes that sent an
   advert are listed by public key with their advertised position; entries with a
   bare one-byte hash are senders seen only in frames that carry no key.
+  MeshCore lists add FEAT1 and FEAT2 of the node's last advert (as sent, with
+  how FEAT2 decodes) and a Firmware column with the version a firmware tag
+  names (also on the map popup and in the frame details); see
+  [Firmware advert tags](#firmware-advert-tags). They also show what the
+  node's adverts say over time; see [MeshCore adverts](#meshcore-adverts).
   Meshtastic nodes show name,
   id, hardware, last-heard channel,
   `used_hops/hop_start`, SF (the node's own: taken only from a packet heard
@@ -402,6 +747,25 @@ no local node, so the row is hidden.
   and its packet table. The dialog has an **Open in new tab** link to the
   standalone `/node/{num}` view. Node details also show per-source RSSI, SNR
   and frequency-error graphs across the recorded receptions.
+  All three lists have the name/id search and a **Last heard** filter: heard
+  in the last hour, 24 hours, 7 or 30 days, or silent for 24+ hours or 7+
+  days (a node never heard counts as silent). Both carry over when you switch
+  family. MeshCore and Reticulum lists also filter by type and by the gateway
+  that heard the node last. MeshCore adds firmware (from the FEAT2 tag), region
+  (configured regions by name; scope codes no configured region matches are
+  one group, since MeshCore transport codes change from packet to packet),
+  path hash size, and a **details** filter: has a position, no position,
+  invalid position, invalid signatures, heard directly (0 hops), clock off by
+  more than a day, clock went back, moved, stale advert copies, and names
+  cut to 32 bytes. Reticulum keeps the position and signature ones. Each
+  option shows how many nodes in the list it matches; the MeshCore type filter
+  has "Hash only (no advert)" for senders known only by their hash and
+  "Unknown type (not 1–4)" for the ones shown in red.
+- **Telemetry** — newest self-reported values of the sources (or all nodes) and
+  charts of one node; see [Telemetry](#telemetry).
+- **Nexus** — answers to Nexus commands (Nexus 2.8, OxiMesh, Nexus 2.7) and
+  ping-bot pongs: newest values per node, charts, and every command with its
+  answers; see [Nexus](#nexus).
 - **Map** — Meshtastic and MeshCore nodes with a known position; see [Map](#map).
 - **Packets** — family switch for Meshtastic packets, MeshCore JRAW and
   Reticulum JRAW. The Meshtastic table is protocol-oriented with time,
@@ -436,7 +800,8 @@ no local node, so the row is hidden.
   Type 1 (JenCore/MeshCore) shows route, payload type, path hashes,
   sender/destination hashes and ADVERT name/public key when present; type 2
   (JenRNode/Reticulum) shows the raw payload plus parsed packet/context,
-  destination hash, public key and announce name when present; type 3
+  destination hash, public key and the decoded announce (see Reticulum
+  announces below); type 3
   (Meshtastic) shows the encoded `MeshPacket` and portnum. Each row has expandable hex, shows
   `Δf`/`CR` when present, and marks frames decoded with an extra key. MeshCore
   frames also show their region and last hop; this feed lists every copy.
@@ -453,7 +818,7 @@ no local node, so the row is hidden.
     their packet hash, with the sender, payload type and channel. Reticulum rows are grouped by
     the packet hash RNS itself uses (flags low nibble plus the packet after
     the hops byte, transport id skipped), with the announce name, packet
-    type/context and destination. Every receiver heard from since the oldest packet
+    type/context (plus the destination type of a known announce) and destination. Every receiver heard from since the oldest packet
     shown gets a column, even if it heard none of them. A cell holds the
     *first* copy that receiver heard: RSSI · SNR, hops (Meshtastic
     `used/start`, MeshCore path length, Reticulum hops byte), `×n` when it
@@ -474,6 +839,11 @@ no local node, so the row is hidden.
   Each opens horizontal direct
   and back-route graphs with hop node IDs and per-hop SNR when present; a
   `decrypted` marker identifies traces recovered with an extra key.
+  A route only ends at its destination when the receiver that heard the
+  packet *is* that destination (our node receiving the reply to its own
+  trace). Otherwise the graph ends at the receiver, dashed, marked
+  "(so far)": a reply or request overheard on the way has not reached
+  the rest of its route yet. The direct route of a reply is always complete.
   MeshCore: TRACE packets and node discovery rounds from the newest 5,000
   frames of those types. A trace shows its requested route with the SNR each
   reached hop measured (unreached hops dashed; the originator is not named in
@@ -564,6 +934,43 @@ Relative times use the server receive time. In the Traces tab a reply
 (`request_id` set) is drawn requester → target; unknown hops (`0xffffffff`) and
 unknown SNR (`-128`) are marked as unknown.
 
+
+## Reticulum announces
+
+An announce does not carry its destination's name, only `name hash` =
+SHA-256 of the full name (`app.aspect…`), first 10 bytes. Muxtastic hashes
+the names of well-known destinations and compares:
+
+| Destination | Shown as | App data decoded |
+| --- | --- | --- |
+| `lxmf.delivery` | LXMF delivery (Sideband, MeshChat, NomadNet users) | display name, stamp cost, supported features (LXMF ≥ 0.5 msgpack, or the older bare name) |
+| `lxmf.propagation` | LXMF propagation node | enabled, node clock, transfer/sync limits, stamp/peering costs, name, software and version |
+| `lxmf.propagation.control` | LXMF propagation control | — |
+| `nomadnetwork.node` | Nomad Network node (also rngit pages) | node name |
+| `lxst.telephony`, `lxst.call.endpoint` | LXST telephony / call endpoint | — |
+| `rnstransport.discovery.interface` | Interface discovery | interface name, type, transport, reachable on/port, position, frequency/bandwidth/SF/CR, IFAC network name (an IFAC passphrase is never shown) unless encrypted for its network |
+| `rnstransport.probe`, `.remote.management`, `.info.blackhole`, `.network`, `.network.instance.<identity>` | Transport destinations | — |
+| `rnsh`, `rncp.receive`, `rnx.execute`, `git.repositories` | RNS utilities | — |
+
+Unknown destinations keep the earlier behaviour: printable app data becomes
+the name, msgpack is shown as structure, anything else as hex.
+
+Every announce is checked the way RNS checks it: the destination hash must
+equal SHA-256(name hash + identity hash) and the Ed25519 signature must
+verify. Failures stay listed but are red ("⚠ invalid"), and only valid
+announces may set a node's name, key and destination type; the rest are
+counted in `jraw_nodes.bad_announces`. A frame marked ANNOUNCE that is too
+short to hold an announce is red too. The detail card also shows the
+identity hash, the ratchet flag and when the sender created the announce
+(the last 5 bytes of its random hash). Relays and path responses repeat
+announces unchanged, so only a time in the future is flagged, not an old one.
+
+Formats follow the reference code: LXMF `LXMRouter.get_announce_app_data` and
+`get_propagation_node_app_data`, Nomad Network `Node.announce`, RNS
+`Discovery.InterfaceAnnouncer`. Test vectors in
+`crates/muxtastic-core/tests/vectors/rns_*.hex` were signed with the reference
+RNS code and pass its `Identity.validate_announce`.
+
 ## HTTP API
 
 | Endpoint | Description |
@@ -580,6 +987,7 @@ unknown SNR (`-128`) are marked as unknown.
 | `GET /api/jraw-stats?kind=1\|2` | MeshCore or Reticulum statistics for the Mesh Stats tab |
 | `GET /api/config` | Map tile source and the names (never keys) of the configured MeshCore channels and regions |
 | `GET /static/style.css` | Dashboard styles |
+| `GET /static/themes.js` | Colour themes, applied before the page renders |
 | `GET /api/stats?status=false` | The same without the live status, so an unchanged result can be answered with 304 |
 | `GET /api/stats` | Live status, node cards, physical/MQTT sources, rates, percentages, per-channel counts (with `key` and `node_count`) and channel list |
 | `GET /api/channel-nodes?key=<name\|#index>` | Senders on one channel, busiest first, with packet count, share and bytes |
@@ -599,13 +1007,17 @@ unknown SNR (`-128`) are marked as unknown.
 | `GET /api/relay-series?receiver=!hex&limit=2000` | Reception samples for relay line timelines |
 | `GET /api/traceroutes?limit=200` | Recent direct/back traceroutes |
 | `GET /api/direct-nodes?receiver=!hex&limit=200` | Zero-hop nodes heard directly by one physical source |
-| `GET /api/packets?portnum=N&channel=<name\|#index>&gateway=!hex&source=physical&decrypted=true&limit=500` | Filtered packet list |
+| `GET /api/packets?portnum=N&channel=<name\|#index>&gateway=!hex&source=physical&decrypted=true&ok_to_mqtt=yes&limit=500` | Filtered packet list (`ok_to_mqtt`: `yes`, `no`, `unset`, `unknown`) |
 | `GET /api/packet-filters` | Protocol and gateway options/counts for the Packets tab |
 | `GET /api/jraw-nodes?kind=1\|2&limit=500` | MeshCore or Reticulum nodes from JRAW adverts |
 | `GET /api/mqtt-gateways?limit=500` | Gateways seen in MQTT-sourced packets/raw frames |
 | `GET /api/receptions?from_num=N&packet_id=N` | Per-gateway receptions for one packet |
 | `GET /api/adsb/aircraft?max_age=3600` | Aircraft heard in the last `max_age` seconds (10 s to 7 days), newest first, each with a `trail` of `[lat, lon, altitude_ft, unix, quality]` |
 | `GET /api/adsb/frames?icao=HEX&limit=200` | Newest ADS-B frames (at most 2000), of one aircraft or all, with status and a decoded summary |
+| `GET /api/telemetry/latest?max_age=604800` | Every node that reported in the last `max_age` seconds (60 s to 90 days), sources first: the newest sample of each kind (`device`, `local`, `environment`, `power`, `air_quality`, `health`, `host`, `traffic`, `queue`, `myinfo`, `metadata`, `invalid`) with time, gateway and fields, plus `flags` for implausible values |
+| `GET /api/telemetry/series?node=!xxxxxxxx&range=86400&buckets=120&tz=60&end=` | One node's telemetry in buckets: `series` (mean of each `kind.field`), `increases` (growth of counters per bucket), `reboots`, `flags`, `samples` |
+| `GET /api/nexus/overview?max_age=604800` | Nexus/OxiMesh replies and pongs: `nodes` (newest values per node), the newest 300 `exchanges` (command with its answers), counts of commands, replies, pages, pongs |
+| `GET /api/nexus/series?node=!xxxxxxxx&range=86400&buckets=120&tz=60&end=` | One node's reply values in buckets, same shape as the telemetry series (`rt.voltage`, `telemetry.temperature`, `pong_heard.rssi`, …) |
 | `GET /api/adsb/stats` | Frame and aircraft counts for the last hour and day, frames by status and receiver |
 
 All responses are JSON except `/` and the static assets.
@@ -633,15 +1045,19 @@ Tables:
 
 | Table | Contents |
 |---|---|
-| `packets` | One summary row per Meshtastic packet, deduplicated on `(from_num, packet_id)` when the id is non-zero (id, from/to, relay node, local channel index, resolved `channel_name`, `decrypted` flag, portnum, payload `bytes`, transport, via_mqtt, ingestion `source`, reception/gateway counts, best SNR/RSSI, RF/hops, Nexus `rx_frequency_error`/`rx_coding_rate`/`rx_sf_tier`, received_at) |
+| `packets` | One summary row per Meshtastic packet, deduplicated on `(from_num, packet_id)` when the id is non-zero (id, from/to, relay node, local channel index, resolved `channel_name`, `decrypted` flag, portnum, payload `bytes`, transport, via_mqtt, ingestion `source`, reception/gateway counts, best SNR/RSSI, RF/hops, Nexus `rx_frequency_error`/`rx_coding_rate`/`rx_sf_tier`, received_at; since schema v24 the sender's `ok_to_mqtt` flag) |
 | `packet_receptions` | One row per reception, including repeats from the same gateway: local channel index, resolved `channel_name`, `decrypted` flag, receiver id, relay node, source, RSSI, SNR, hop data, Nexus `Δf`/`CR`/`rx_sf_tier` when available, rx_time and received_at |
 | `messages` | Text messages, deduplicated on `(from_num, packet_id)` when the id is non-zero; local channel index, resolved `channel_name`, ingestion source and Nexus diagnostics |
-| `nodes` | Latest known node identity, RF metrics, battery, position, public key and latest ingestion source |
+| `source_favorites` | Schema v25: the newest `is_favorite` each source reported per node (from its node DB or an admin message through the mux), with `updated_at` |
+| `source_node_dumps` | Schema v25: when each source last began sending its node DB |
+| `messages.reply_id` | Schema v26: the `reply_id` of a text message (which command a Nexus reply answers); filled back from the raw frames on upgrade |
+| `nodes` | Latest known node identity, RF metrics, battery, position, public key and latest ingestion source. Since schema v24 `ok_to_mqtt`, `ok_to_mqtt_at`, `ok_to_mqtt_changes` (see [OK to MQTT](#ok-to-mqtt)) |
 | `node_sf` | Since schema v19: per Meshtastic node, the `rx_sf_tier` and time of the last packet heard *directly* (`hop_start = hop_limit`). A relayed copy carries the relay's SF, not the sender's, so it never counts. Filled from the stored receptions when the database is upgraded |
 | `channels` | Global channel index/name fallback |
 | `node_channels` | Per-receiver channel index/name map (since schema v9) |
-| `jraw_nodes` | MeshCore/Reticulum advert nodes, public keys and frame counts (schema v12). Since schema v16 advertised MeshCore nodes are keyed by full public key and keep their advertised `latitude`/`longitude`. Since schema v19 `sf_tier` is the SF of the last advert heard straight from the node (empty path) |
+| `jraw_nodes` | MeshCore/Reticulum advert nodes, public keys and frame counts (schema v12). Since schema v16 advertised MeshCore nodes are keyed by full public key and keep their advertised `latitude`/`longitude`. Since schema v19 `sf_tier` is the SF of the last advert heard straight from the node (empty path). Since schema v20 Reticulum rows keep the `aspect` (full destination name) of their last valid announce and count `bad_announces`; the upgrade replays the stored announces. Since schema v21 MeshCore rows keep `advert_feat2` and since v22 `advert_feat1`, the FEAT fields of the node's last advert (NULL when it had none); since v23 the advert counters described in [MeshCore adverts](#meshcore-adverts) (`advert_ts`, `advert_heard_at`, `first_advert_at`, `advert_count`, `min_hops`, `advert_hash_size`, `advert_scope`, `advert_frame_id`, `advert_data_len`, `stale_adverts`, `clock_backsteps`, `position_changes`; invalid adverts are counted in `bad_announces`); the v23 upgrade replays the stored adverts |
 | `raw_frames` | Reassembled JRAW frames plus Meshtastic packet protobufs, kind/source, gateway, sequence, frame blob, MeshCore header fields, Nexus diagnostics and RF metrics. Since schema v17 MeshCore frames also store `packet_hash` (shared by every copy of a packet) and `path_hash_size`. Since schema v18 every row has `sf_tier` (the Nexus `rx_sf_tier` of the JRAW chunk that carried it), as do `packets`, `packet_receptions` and `messages` (`rx_sf_tier`) |
+| `telemetry` | One row per telemetry report or source status: `node_num`, `packet_id` (0 for status), `kind`, first `gateway`, `source`, `local` (sent by the gateway node to its app) and `metrics` JSON with exactly the fields sent. Unique on `(node_num, packet_id, kind)` when the id is non-zero |
 | `traceroutes` | Traceroute responses with direct `route`/`snr_towards` and back `route_back`/`snr_back` JSON arrays |
 
 The `bytes` column is the decoded payload length (or encrypted payload length
@@ -656,7 +1072,7 @@ configured channels in stats or filters. Crystal-clear (decoded) packets have a
 portnum; opaque packets have `portnum = NULL`.
 
 `web.retention_days` (default `7`, `0` disables) prunes `packets`, `messages`,
-`packet_receptions`, `raw_frames` and `traceroutes` older than the window.
+`packet_receptions`, `raw_frames`, `telemetry` and `traceroutes` older than the window.
 Nodes and channels are kept.
 
 Example:
@@ -698,7 +1114,11 @@ message row are updated with the real RF values.
 - `crates/muxtastic-web/src/db.rs` — schema, queue writer, queries and types.
 - `crates/muxtastic-web/src/mqtt_source.rs` — read-only broker ingestion for
   `--web-only` or alongside the physical nodes.
+- `crates/muxtastic-web/src/telemetry_db.rs` — telemetry and source status:
+  storage, plausibility flags, latest values and bucketed series.
 - `crates/muxtastic-web/src/server.rs` — Axum router, JSON API and assets.
+- `crates/muxtastic-core/src/reticulum_announce.rs` — Reticulum announce
+  decoding: known destination names, hash and signature checks, app data.
 - `crates/muxtastic-web/src/static/` — embedded HTML, CSS and JavaScript.
 - `crates/muxtastic/src/app.rs` — database handle, raw-tunnel assembler, uptime.
 - `crates/muxtastic/src/main.rs` — opens the database, starts the writer and web

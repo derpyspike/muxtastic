@@ -235,6 +235,9 @@ pub(crate) async fn handle_from_radio(state: &Arc<AppState>, payload: Vec<u8>) {
             state.broadcast_to_clients(payload);
 
             if let (Some(packet), Some(bridge)) = (packet, state.mqtt_bridge()) {
+                // Before any publish task, so the proxy copy of this packet
+                // that follows can be matched against it.
+                bridge.note_packet_flag(&packet);
                 tokio::spawn(async move {
                     // JRAW frames are not LoRa-transport, so the normal raw
                     // gateway skips them; the assembler above handles them.
