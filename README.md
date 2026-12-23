@@ -94,6 +94,10 @@ mkdir -p logs data          # as your own user, so the container can write them
 docker compose up -d
 ```
 
+This builds the image from source. Releases also publish it for x86_64 and
+ARM64 as `ghcr.io/derpyspike/muxtastic` (`latest`, `1.0`, `1.0.0`); to use that,
+replace `build: .` with the `image:` line in the compose file.
+
 The container runs as an unprivileged user (UID/GID 1000, member of `dialout`).
 See the notes in [`docker-compose.yml`](docker-compose.yml) for other host
 user ids and for USB serial devices.
@@ -214,7 +218,7 @@ cargo fmt --all --check
 Push a tag that matches the Cargo version (`v1.0.0` for `1.0.0`), then run
 **Actions → Release → Run workflow** with that tag. The workflow checks out the
 tag, refuses a tag/version mismatch, runs the tests, and builds Linux x86_64,
-ARM64 and ARMv7 archives with checksums via [`.github/workflows/release.yml`](.github/workflows/release.yml).
+ARM64 and ARMv7 archives with checksums and the container image via [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 ## License
 

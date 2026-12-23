@@ -134,6 +134,120 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # The container image, built from the Dockerfile on a native runner per
+  # architecture. It is pushed without a tag; `image-publish` tags it.
+  image:
+    name: Build image ${{ matrix.arch }}
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ inputs.tag }}
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Check that the image runs
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          test "$(docker run --rm "${IMAGE}" muxtastic --version)" = "muxtastic ${TAG#v}"
+          docker run -d --name mux "${IMAGE}" muxtastic --config configs/config.yaml --mock
+          for _ in $(seq 30); do
+            if docker exec mux sh -c 'grep -qE ":1134 [0-9A-F]+:0000 0A " /proc/net/tcp /proc/net/tcp6'; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs mux
+          echo "::error::the container never listened on port 4404"
+          exit 1
+
+      - name: Save the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/
+          if-no-files-found: error
+
+  image-publish:
+    name: Tag the image
+    needs: [build, image]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # `latest` and the short versions only move for a real release.
+      - name: Create the multi-arch tags
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          STABLE: ${{ !inputs.draft && !inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          tags=(-t "${IMAGE}:${version}")
+          if [[ "${STABLE}" == "true" ]]; then
+            tags+=(-t "${IMAGE}:${version%.*}" -t "${IMAGE}:latest")
+          fi
+          sources=()
+          for digest in digests/*; do
+            sources+=("${IMAGE}@sha256:$(basename "${digest}")")
+          done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "${IMAGE}:${version}"
+
   publish:
     name: Publish GitHub release
     needs: build

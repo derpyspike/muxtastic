@@ -1,6 +1,8 @@
 services:
   muxtastic:
     build: .
+    # Or use the published image instead of building:
+    # image: ghcr.io/derpyspike/muxtastic:latest
     # The image runs as an unprivileged user with UID/GID 1000. If your host
     # user has a different id, either build with matching ids:
     #   build:
