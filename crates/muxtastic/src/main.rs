@@ -52,6 +52,8 @@ struct WebNodes {
     nodes: Vec<(String, u16, Arc<app::AppState>)>,
     external_mqtt_enabled: bool,
     external_mqtt_connected: Arc<AtomicBool>,
+    /// Counters of the "Mesh via UDP" source, when it runs.
+    udp: Option<Arc<muxtastic_web::UdpStatus>>,
     mock: bool,
 }
 
@@ -151,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
     let database = open_web_database(&config);
     let external_mqtt_enabled = config.web.mqtt.enabled && database.is_some();
     let external_mqtt_connected = Arc::new(AtomicBool::new(false));
+    let udp_status = config.web.udp.enabled.then(Arc::default);
 
     if args.web_only {
         let Some(database) = database else {
@@ -164,6 +167,7 @@ async fn main() -> anyhow::Result<()> {
                 nodes: Vec::new(),
                 external_mqtt_enabled,
                 external_mqtt_connected: Arc::clone(&external_mqtt_connected),
+                udp: udp_status.clone(),
                 mock: false,
             },
             shutdown.subscribe(),
@@ -177,6 +181,7 @@ async fn main() -> anyhow::Result<()> {
             shutdown.subscribe(),
         );
         spawn_avr(&config, &database, &shutdown);
+        spawn_udp(&config, &database, udp_status, Vec::new(), &shutdown);
 
         if config.web.mqtt.enabled {
             info!(
@@ -192,8 +197,8 @@ async fn main() -> anyhow::Result<()> {
                 None,
                 shutdown.subscribe(),
             ));
-        } else {
-            warn!("web-only mode has no MQTT source; enable [web.mqtt] to populate the UI");
+        } else if !config.web.udp.enabled {
+            warn!("web-only mode has no source; enable [web.mqtt] or [web.udp] to populate the UI");
         }
 
         // In web-only mode the web server is the whole service: losing it
@@ -250,6 +255,7 @@ async fn main() -> anyhow::Result<()> {
                 nodes: node_states.clone(),
                 external_mqtt_enabled,
                 external_mqtt_connected: Arc::clone(&external_mqtt_connected),
+                udp: udp_status.clone(),
                 mock: args.mock,
             },
             shutdown.subscribe(),
@@ -265,6 +271,16 @@ async fn main() -> anyhow::Result<()> {
             shutdown.subscribe(),
         );
         spawn_avr(&config, database, &shutdown);
+        spawn_udp(
+            &config,
+            database,
+            udp_status,
+            node_states
+                .iter()
+                .map(|(_, _, state)| Arc::clone(state))
+                .collect(),
+            &shutdown,
+        );
 
         if external_mqtt_enabled {
             let local_nodes = node_states.clone();
@@ -592,8 +608,10 @@ fn spawn_web(
         nodes,
         external_mqtt_enabled,
         external_mqtt_connected,
+        udp,
         mock,
     } = web;
+    let udp_endpoint = format!("udp {}:{}", config.udp.group, config.udp.port);
     let database_path = match config.storage {
         WebStorage::Sqlite => config.database.clone(),
         WebStorage::Memory => "memory (volatile)".to_owned(),
@@ -725,6 +743,9 @@ fn spawn_web(
         }
 
         sources.extend(mqtt_sources.into_iter().map(MqttSource::into_status));
+        if let Some(udp) = &udp {
+            sources.push(udp_source_status(udp, udp_endpoint.clone()));
+        }
 
         muxtastic_web::StatusSnapshot {
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -743,6 +764,69 @@ fn spawn_web(
             warn!(%error, "web UI stopped");
         }
     })
+}
+
+/// Start the listen-only "Mesh via UDP" source, when it is enabled.
+fn spawn_udp(
+    config: &muxtastic_core::config::Config,
+    database: &Arc<muxtastic_web::Database>,
+    status: Option<Arc<muxtastic_web::UdpStatus>>,
+    nodes: Vec<Arc<app::AppState>>,
+    shutdown: &watch::Sender<bool>,
+) {
+    let Some(status) = status else {
+        return;
+    };
+    let local_nodes: Arc<muxtastic_web::LocalNodes> = Arc::new(move || {
+        nodes
+            .iter()
+            .map(|state| muxtastic_web::LocalNode {
+                ip: match state.config.node.connection_type {
+                    muxtastic_core::config::ConnectionType::Tcp => {
+                        state.config.node.tcp_host.parse().ok()
+                    }
+                    muxtastic_core::config::ConnectionType::Serial => None,
+                },
+                num: state.node_num(),
+            })
+            .collect()
+    });
+    tokio::spawn(muxtastic_web::run_udp_source(
+        Arc::clone(database),
+        config.web.udp.clone(),
+        status,
+        local_nodes,
+        shutdown.subscribe(),
+    ));
+}
+
+fn udp_source_status(
+    udp: &muxtastic_web::UdpStatus,
+    endpoint: String,
+) -> muxtastic_web::SourceStatus {
+    let packets = udp.packets.load(Ordering::Relaxed);
+    let ignored = udp.ignored.load(Ordering::Relaxed);
+    let mut details = if packets == 0 {
+        "listen-only; nothing received yet".to_owned()
+    } else {
+        format!("listen-only; packets: {packets}")
+    };
+    if ignored > 0 {
+        details.push_str(&format!("; ignored: {ignored}"));
+    }
+    muxtastic_web::SourceStatus {
+        name: "Mesh via UDP".into(),
+        kind: "udp".into(),
+        endpoint,
+        connected: udp.listening.load(Ordering::SeqCst),
+        details,
+        topics: Vec::new(),
+        node: None,
+        receiver: None,
+        virtual_endpoint: None,
+        gateways: Vec::new(),
+        clients: Vec::new(),
+    }
 }
 
 async fn wait_for_shutdown() {

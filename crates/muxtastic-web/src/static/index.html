@@ -242,6 +242,7 @@
           <option value="physical">LoRa</option>
           <option value="mqtt">MQTT</option>
           <option value="client">Client</option>
+          <option value="udp">UDP</option>
         </select>
         <select id="packet-decrypted">
           <option value="">Any decryption</option>
@@ -309,6 +310,7 @@
       <div class="subtabs" id="receptions-view" role="tablist" aria-label="View">
         <button type="button" data-view="live" class="active" role="tab" aria-selected="true">Live</button>
         <button type="button" data-view="matrix" role="tab" aria-selected="false">Matrix</button>
+        <button type="button" data-view="udp" role="tab" aria-selected="false">UDP</button>
       </div>
       <div class="toolbar">
         <button id="receptions-refresh" class="button">Refresh</button>
@@ -328,6 +330,16 @@
         <span class="muted" id="receptions-count"></span>
       </div>
       <div id="receptions-list" class="raw-list"></div>
+      <div id="receptions-udp" hidden>
+        <p class="muted matrix-note">What nodes with "UDP broadcast" on transmit: their own packets and the ones they relay, not everything they hear. SNR and RSSI are what the relay measured when it heard the packet; hops include the relay itself. A relay is announced before it waits for the radio, so one cancelled there is still listed. Anyone on the LAN can send these packets, so they are not proof.</p>
+        <div class="cards" id="udp-senders"></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Sent</th><th>By</th><th>Kind</th><th>From</th><th>To</th><th>Port</th><th class="num">Hops</th><th class="num">SNR</th><th class="num">RSSI</th><th class="num">Size</th></tr></thead>
+            <tbody id="udp-body"></tbody>
+          </table>
+        </div>
+      </div>
       <div id="receptions-matrix" hidden>
         <p class="muted matrix-note">Packets of the ticked networks, newest first. Each column is one receiver (your radios first, then MQTT gateways); a cell shows the first copy that receiver heard: RSSI · SNR, hops (Meshtastic: used/start), ×n when it heard more copies, and who relayed it to the receiver (Meshtastic: the last byte of the relay's node id; MeshCore: the last repeater in the path). Hover a cell for the details.</p>
         <div class="table-wrap matrix-wrap"><table class="matrix" id="matrix-table"></table></div>

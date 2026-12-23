@@ -87,6 +87,60 @@ Limitations:
   `source` column records how the row entered this database (`physical`, `mqtt`
   or `client`).
 
+## Mesh via UDP source
+
+Meshtastic and Nexus nodes on Wi-Fi or Ethernet can send what they transmit to
+the LAN ("UDP broadcast" in the network settings). Muxtastic can listen to it:
+
+```toml
+[web.udp]
+enabled = true
+# group = "239.0.0.69"        # the firmware's group and port
+# port = 4403
+# interface = "192.168.1.10"  # local address to join on; unset = the system picks
+```
+
+What to expect:
+
+- A node sends its own packets and the ones it relays, **not everything it
+  hears**. It does so before the packet waits for the radio: a relay cancelled
+  there, because another node was faster, is still listed.
+- The source only listens. It never sends, and nothing from it reaches the MQTT
+  bridge, a node or a mux client.
+- Packets are always encrypted and are opened with the
+  `[[web.extra_channels]]` keys, like any other opaque packet.
+- For a node the mux is **connected to**, only the transmission is stored: its
+  own connection already reports what it hears, and a second copy would count
+  the reception twice. This also holds while that connection is down.
+- For any **other** node, a relayed packet also counts as a reception of that
+  node with source `udp`. RSSI and SNR are what the relay measured. The hop
+  count includes the relay itself, and who the relay heard is unknown.
+- Datagrams do not name their sender. It is known from the `tcp_host` of a
+  configured node (an IP address, not a host name) or learned from the first
+  packet the node makes itself, and remembered; until then its address is
+  shown. The packet's relay byte must agree each time. A packet relayed by an
+  unknown node is kept without a reception.
+- Anyone on the LAN can send to the group, so this is not proof of anything.
+
+The packets are in **Receptions → UDP**, and **Packets** marks who relayed a
+packet with `↻`.
+
+Multicast stays on the local network: it does not cross routers, VPNs or
+Tailscale. Turning the setting on for several nodes on one LAN also makes them
+relay each other's packets over LoRa. If nothing arrives, check the firewall:
+UDP port 4403 to `239.0.0.69` has to be let in, and IGMP too, so that a switch
+with IGMP snooping keeps forwarding the group. On NixOS:
+
+```nix
+networking.firewall.extraCommands = ''
+  iptables -w -A nixos-fw -i eth0 -d 239.0.0.69 -p udp --dport 4403 -j nixos-fw-accept
+  iptables -w -A nixos-fw -i eth0 -p igmp -j nixos-fw-accept
+'';
+```
+
+The group is joined again after five minutes without a packet, so a change of
+network is picked up.
+
 ## Extra channel decryption
 
 Opaque packets can be decoded with extra channel keys stored in the web config:
@@ -805,10 +859,11 @@ no local node, so the row is hidden.
   (Meshtastic) shows the encoded `MeshPacket` and portnum. Each row has expandable hex, shows
   `Δf`/`CR` when present, and marks frames decoded with an extra key. MeshCore
   frames also show their region and last hop; this feed lists every copy.
-- **Receptions** — two views:
+- **Receptions** — three views:
   - **Live**: recent per-gateway packet observations with receiver,
     packet/from ids, relay node, source, SNR, RSSI, `Δf`, `CR`, SF, hops,
     receive time and a `decrypted` marker.
+  - **UDP**: what nodes transmit, see [Mesh via UDP](#mesh-via-udp-source).
   - **Matrix**: the last 50–500 packets as rows and one column per
     receiver (own radios first, then MQTT gateways, each with how many of the
     shown packets it heard). Tick boxes pick the networks: Meshtastic (the
@@ -860,6 +915,7 @@ no local node, so the row is hidden.
   `MQTT` source card instead of repeating each physical node; its expandable
   gateways list shows every local node uplinking through it plus every gateway
   seen in MQTT-sourced packets, with name, packet count and last-heard time.
+  Mesh via UDP has its own card with the group and how much arrived.
   Each physical source has expandable direct-node, connected-client and relay
   stats lists. Clients show peer IP:port, connected/idle time and RX/TX
   bytes/frame counts. Relay stats group receptions by relay byte with packet
@@ -1000,6 +1056,7 @@ RNS code and pass its `Identity.validate_announce`.
 | `GET /api/raw?kind=1\|2\|3&limit=200` | Reassembled JRAW or Meshtastic raw frames |
 | `GET /api/channels` | Channels seen in packet history |
 | `GET /api/receptions?limit=200` | Recent per-gateway receptions |
+| `GET /api/udp?limit=200` | Mesh via UDP: `senders` of the last 24 hours (relayed and own packets) and the newest `transmissions` (at most 1000) |
 | `GET /api/reception-matrix?limit=100&networks=meshtastic` | The newest packets (1–500) of the listed networks (`meshtastic`, `meshcore`, `reticulum`, comma-separated; default Meshtastic) with the first copy each receiver heard (`receivers`, `packets[].cells`) |
 | `GET /api/hourly-breakdown?kind=0\|1\|2\|4&range=&end=&buckets=&tz=` | Meshtastic packets (0), MeshCore (1), Reticulum (2) or ADS-B (4; 3 is the Meshtastic raw feed in `/api/raw`) frames per time bucket, split by one property per chart. `range` seconds (300–7776000, default 86400) ending at `end` (unix time, default now); the bucket size is the smallest of 1 min … 7 days giving at most `buckets` (6–400, default 24); `tz` minutes east of UTC aligns buckets to local time. Returns `start`, `end`, `step`, `slots`, `totals` and the charts. Cached per window (see Polling behaviour) |
 | `GET /api/receptions?from_num=N&limit=500` | Receptions for one node, grouped by source in the UI |
@@ -1051,6 +1108,7 @@ Tables:
 | `source_favorites` | Schema v25: the newest `is_favorite` each source reported per node (from its node DB or an admin message through the mux), with `updated_at` |
 | `source_node_dumps` | Schema v25: when each source last began sending its node DB |
 | `messages.reply_id` | Schema v26: the `reply_id` of a text message (which command a Nexus reply answers); filled back from the raw frames on upgrade |
+| `udp_transmissions` | Schema v27: one row per packet a node sent over Mesh via UDP: `sender_num` (NULL until identified), `sender_ip`, `own` or relayed, hops, and the RSSI/SNR the relay measured |
 | `nodes` | Latest known node identity, RF metrics, battery, position, public key and latest ingestion source. Since schema v24 `ok_to_mqtt`, `ok_to_mqtt_at`, `ok_to_mqtt_changes` (see [OK to MQTT](#ok-to-mqtt)) |
 | `node_sf` | Since schema v19: per Meshtastic node, the `rx_sf_tier` and time of the last packet heard *directly* (`hop_start = hop_limit`). A relayed copy carries the relay's SF, not the sender's, so it never counts. Filled from the stored receptions when the database is upgraded |
 | `channels` | Global channel index/name fallback |

@@ -95,6 +95,11 @@ pub fn parse_from_radio(bytes: &[u8]) -> Option<NexusDiagnostics> {
     None
 }
 
+/// Parse diagnostics from one bare `MeshPacket`, as sent over UDP.
+pub fn parse_packet(bytes: &[u8]) -> Option<NexusDiagnostics> {
+    parse_mesh_packet(bytes, 0, bytes.len())
+}
+
 fn parse_mesh_packet(bytes: &[u8], start: usize, end: usize) -> Option<NexusDiagnostics> {
     let mut offset = start;
     let mut frequency_error = None;

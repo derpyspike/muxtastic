@@ -155,7 +155,8 @@ try_all_one_byte_keys = true
 
 Loopback-only by default, no authentication; use a reverse proxy if exposed.
 The read-only `[web.mqtt]` source can run with `--web-only` or alongside
-physical nodes. See [docs/web-ui.md](docs/web-ui.md).
+physical nodes. So can `[web.udp]`, which listens to nodes with "Mesh via UDP"
+on and shows which packets they relay. See [docs/web-ui.md](docs/web-ui.md).
 
 ## MQTT bridge
 
@@ -210,7 +211,7 @@ cargo fmt --all --check
 
 ## Releases
 
-Push a tag that matches the Cargo version (`v0.5.0` for `0.5.0`), then run
+Push a tag that matches the Cargo version (`v1.0.0` for `1.0.0`), then run
 **Actions → Release → Run workflow** with that tag. The workflow checks out the
 tag, refuses a tag/version mismatch, runs the tests, and builds Linux x86_64,
 ARM64 and ARMv7 archives with checksums via [`.github/workflows/release.yml`](.github/workflows/release.yml).

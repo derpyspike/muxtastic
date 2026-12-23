@@ -513,6 +513,11 @@ function gatewayLabels(value) {
   return parts.length ? parts.map(gatewayLabel).join(", ") : "";
 }
 
+/** How a packet reached Muxtastic. */
+function packetSourceLabel(source) {
+  return { mqtt: "MQTT", client: "Client", udp: "UDP" }[source] || "LoRa";
+}
+
 function relayId(value) {
   const node = Number(value ?? 0);
   if (!node) return null;
@@ -3294,7 +3299,7 @@ function renderSources(sources, telemetry = []) {
     const card = element("div", "source-card");
 
     const badge = element("div", "node-badge");
-    badge.textContent = node?.short_name || (source.kind === "mqtt" ? "MQ" : "PHY");
+    badge.textContent = node?.short_name || (source.kind === "mqtt" ? "MQ" : source.kind === "udp" ? "UDP" : "PHY");
     badge.style.background = node?.color || "#45475a";
     badge.style.color = contrastText(node?.color);
 
@@ -3904,6 +3909,7 @@ function renderMessages(messages) {
     }
     if (message.relay_node) meta.appendChild(element("span", "", `relay ${relayId(message.relay_node)}`));
     if (message.source === "mqtt") meta.appendChild(element("span", "", "source MQTT"));
+    if (message.source === "udp") meta.appendChild(element("span", "", "source UDP"));
     if (message.source === "client") meta.appendChild(element("span", "", "source client"));
     if (message.via_mqtt) meta.appendChild(element("span", "", "via MQTT"));
     if (message.decrypted) meta.appendChild(decryptedTag());
@@ -4399,7 +4405,7 @@ function meshCoreReceptionsRow(frame, columns) {
     const gateway = element("td", "", gatewayLabel(copy.gateway_id));
     gateway.title = copy.gateway_id;
     line.appendChild(gateway);
-    line.appendChild(element("td", "muted", copy.source === "mqtt" ? "MQTT" : "PHY"));
+    line.appendChild(element("td", "muted", copy.source === "mqtt" ? "MQTT" : copy.source === "udp" ? "UDP" : "PHY"));
     line.appendChild(element("td", "num", fmtSnr(copy.rx_snr)));
     line.appendChild(element("td", "num", fmtRssi(copy.rx_rssi)));
     for (const td of rxDiagnosticsCells(copy)) line.appendChild(td);
@@ -4506,7 +4512,7 @@ function renderJrawPackets(frames, family, filtered) {
     add(element("td", "num", fmtBytes(frame.frame_len)));
     add(element("td", "num", fmtSnr(frame.rx_snr)));
     add(element("td", "num", fmtRssi(frame.rx_rssi)));
-    add(element("td", "muted", frame.source === "mqtt" ? "MQTT" : "PHY"));
+    add(element("td", "muted", frame.source === "mqtt" ? "MQTT" : frame.source === "udp" ? "UDP" : "PHY"));
     body.appendChild(row);
   }
 }
@@ -4635,7 +4641,7 @@ function renderPacketGateways(container, packet, receptions) {
     const gateway = element("td", "", gatewayLabel(copy.receiver));
     gateway.title = copy.receiver;
     line.appendChild(gateway);
-    line.appendChild(element("td", "muted", copy.source === "mqtt" ? "MQTT" : copy.source === "client" ? "Client" : "LoRa"));
+    line.appendChild(element("td", "muted", packetSourceLabel(copy.source)));
     const after = Number(copy.received_at) - first;
     const heard = clockElement("td", "clock-time", copy.received_at);
     if (after > 0) heard.appendChild(element("span", "muted", ` +${fmtDuration(after)}`));
@@ -4663,8 +4669,22 @@ function renderPacketGateways(container, packet, receptions) {
   container.appendChild(table);
 }
 
-/** The gateways that heard a packet; with more than one, opens a per-gateway table. */
+const UDP_RELAY_NOTE =
+  "Seen over Mesh via UDP, which a node sends before the packet waits for its turn on the radio: a relay cancelled there, because another node was faster, is still listed.";
+
+/** The gateways that heard a packet, and the nodes that relayed it over UDP. */
 function packetGatewaysCell(packet, row) {
+  const cell = packetHeardCell(packet, row);
+  if (packet.relayed_by) {
+    const relayed = element("div", "relayed-by muted", `↻ ${gatewayLabels(packet.relayed_by)}`);
+    relayed.title = `Relayed by ${gatewayLabels(packet.relayed_by)}\n${UDP_RELAY_NOTE}`;
+    cell.appendChild(relayed);
+  }
+  return cell;
+}
+
+/** With more than one gateway, opens a per-gateway table. */
+function packetHeardCell(packet, row) {
   const names = gatewayLabels(packet.gateways) || (packet.via_mqtt ? "MQTT" : "—");
   const gateways = Number(packet.gateway_count || 0);
   const copies = Number(packet.reception_count || 0);
@@ -4737,9 +4757,7 @@ function renderPackets(packets) {
 
     const source = element("td", "muted");
     source.appendChild(
-      document.createTextNode(
-        packet.source === "mqtt" ? "MQTT" : packet.source === "client" ? "Client" : "LoRa",
-      ),
+      document.createTextNode(packetSourceLabel(packet.source)),
     );
     if (packet.via_mqtt && packet.source !== "mqtt") source.appendChild(document.createTextNode(" · via MQTT"));
     if (packet.decrypted) source.appendChild(decryptedTag());
@@ -6439,7 +6457,7 @@ function renderRaw(frames) {
     const gateway = element("span", "", gatewayLabel(frame.gateway_id));
     gateway.title = frame.gateway_id;
     head.appendChild(gateway);
-    head.appendChild(element("span", "muted", frame.source === "mqtt" ? "source MQTT" : "source PHY"));
+    head.appendChild(element("span", "muted", frame.source === "mqtt" ? "source MQTT" : frame.source === "udp" ? "source UDP" : "source PHY"));
     if (frame.decrypted) head.appendChild(decryptedTag());
     if (frame.region_code != null) {
       const region = element("span", "region-tag");
@@ -6571,9 +6589,64 @@ function renderRecentReceptions(receptions) {
   }
 }
 
+/** Who sent a UDP transmission: the node, or the address until it is known. */
+function udpSenderLabel(num, ip) {
+  return num == null ? ip : gatewayLabel(shortId(num));
+}
+
+function renderUdp(overview) {
+  const senders = $("udp-senders");
+  senders.replaceChildren();
+  for (const sender of overview.senders) {
+    const card = element("div", "card");
+    card.appendChild(element("div", "label", udpSenderLabel(sender.num, sender.ip)));
+    card.appendChild(element("div", "value", String(sender.relayed)));
+    const note = element("div", "sub", `relayed in 24 h · ${sender.own} own · ${sender.ip}`);
+    note.title = sender.num == null
+      ? "Not identified yet: its next packet of its own will say which node this is."
+      : shortId(sender.num);
+    card.appendChild(note);
+    senders.appendChild(card);
+  }
+  const rows = overview.transmissions;
+  $("receptions-count").textContent = `${rows.length} shown`;
+  const body = $("udp-body");
+  body.replaceChildren();
+  if (!rows.length) {
+    const row = element("tr");
+    const cell = element("td", "muted", "Nothing heard over UDP yet. It needs [web.udp] enabled, a node on this LAN with UDP broadcast on, and a firewall that lets the group in.");
+    cell.colSpan = 10;
+    row.appendChild(cell);
+    body.appendChild(row);
+    return;
+  }
+  for (const item of rows) {
+    const row = element("tr");
+    row.appendChild(clockElement("td", "clock-time", item.received_at, ` · #${item.packet_id}`));
+    const sender = element("td", "", udpSenderLabel(item.sender_num, item.sender_ip));
+    sender.title = `${item.sender_num == null ? "unknown node" : shortId(item.sender_num)} at ${item.sender_ip}, relay byte ${relayId(item.relay_node) || "0x00"}`;
+    row.appendChild(sender);
+    row.appendChild(element("td", item.own ? "muted" : "", item.own ? "own" : "↻ relay"));
+    const from = element("td", "", gatewayLabel(shortId(item.from_num)));
+    from.title = shortId(item.from_num);
+    row.appendChild(from);
+    const to = element("td", "", Number(item.to_num) === 0xffffffff ? "broadcast" : gatewayLabel(shortId(item.to_num)));
+    to.title = shortId(item.to_num);
+    row.appendChild(to);
+    row.appendChild(element("td", "", item.portnum_name));
+    const hops = hopsInfo(item.hop_start, item.hop_limit);
+    row.appendChild(hopsElement("td", "num", hops));
+    row.appendChild(element("td", `num ${snrQuality(item.rx_snr)}`.trim(), fmtSnr(item.rx_snr)));
+    row.appendChild(element("td", "num", fmtRssi(item.rx_rssi)));
+    row.appendChild(element("td", "num", fmtBytes(item.bytes)));
+    body.appendChild(row);
+  }
+}
+
 function showReceptionsView() {
   const matrix = state.receptionsView === "matrix";
-  $("receptions-list").hidden = matrix;
+  $("receptions-list").hidden = state.receptionsView !== "live";
+  $("receptions-udp").hidden = state.receptionsView !== "udp";
   $("receptions-matrix").hidden = !matrix;
   for (const id of ["matrix-limit", "matrix-networks", "matrix-mqtt-toggle", "matrix-diag-toggle"]) $(id).hidden = !matrix;
   for (const button of document.querySelectorAll("#receptions-view button")) {
@@ -6750,7 +6823,7 @@ function renderReceptionMatrix(matrix) {
     const th = element("th", `matrix-col ${receiver.source === "physical" ? "lora" : "mqtt"}`);
     th.title = `${receiver.receiver} via ${receiver.source}: heard ${receiver.packets} of these ${packets.length} packets`;
     th.appendChild(element("div", "", gatewayLabel(receiver.receiver)));
-    th.appendChild(element("div", "muted", `${receiver.source === "physical" ? "LoRa" : "MQTT"} · ${receiver.packets}/${packets.length}`));
+    th.appendChild(element("div", "muted", `${packetSourceLabel(receiver.source)} · ${receiver.packets}/${packets.length}`));
     headRow.appendChild(th);
   }
   head.appendChild(headRow);
@@ -6796,6 +6869,11 @@ async function loadReceptions(run) {
       `${state.nodeNamesVersion}|${state.matrixMqtt}|${state.matrixDiag}|${networks}`,
       () => renderReceptionMatrix(matrix),
     );
+    return;
+  }
+  if (state.receptionsView === "udp") {
+    const overview = await fetchJson(run, "/api/udp?limit=200");
+    renderIfChanged("udp", overview, String(state.nodeNamesVersion), () => renderUdp(overview));
     return;
   }
   const receptions = await fetchJson(run, "/api/receptions?limit=200");

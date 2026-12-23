@@ -39,6 +39,8 @@ pub enum DbSource {
     Mqtt,
     /// Echoed locally from a connected client.
     Client,
+    /// Multicast on the LAN by a node with "Mesh via UDP" on.
+    Udp,
 }
 
 impl DbSource {
@@ -47,6 +49,7 @@ impl DbSource {
             Self::Physical => "physical",
             Self::Mqtt => "mqtt",
             Self::Client => "client",
+            Self::Udp => "udp",
         }
     }
 }
@@ -62,6 +65,7 @@ pub enum DbWrite {
         channel_name: Option<String>,
     },
     Raw(Box<RawTunnelFrame>),
+    Udp(Box<crate::udp_db::UdpPacket>),
 }
 
 pub type DbReceiver = mpsc::Receiver<DbWrite>;
@@ -241,6 +245,24 @@ impl Database {
         if self.tx.try_send(DbWrite::Raw(Box::new(frame))).is_err() {
             self.note_drop(&self.dropped_raw_frames, "raw frame");
         }
+    }
+
+    pub fn record_udp(&self, packet: crate::udp_db::UdpPacket) {
+        if self.tx.try_send(DbWrite::Udp(Box::new(packet))).is_err() {
+            self.note_drop(&self.dropped_frames, "UDP packet");
+        }
+    }
+
+    /// The node last identified at each UDP sender address.
+    pub(crate) fn known_udp_senders(&self) -> Result<Vec<(String, u32)>> {
+        let connection = self.reader();
+        crate::udp_db::known_senders(&connection)
+    }
+
+    /// Newest transmissions seen over UDP, and who sent how many.
+    pub fn query_udp(&self, limit: usize) -> Result<crate::udp_db::UdpOverview> {
+        let connection = self.reader();
+        crate::udp_db::overview(&connection, limit, now_unix())
     }
 
     fn note_drop(&self, counter: &AtomicU64, kind: &str) {
@@ -619,6 +641,7 @@ impl Database {
             "traceroutes",
             "raw_frames",
             "telemetry",
+            "udp_transmissions",
             "packets",
         ] {
             let sql = format!(
@@ -767,6 +790,28 @@ fn apply_write(
             now,
         ),
         DbWrite::Raw(frame) => apply_raw(connection, &frame, now),
+        DbWrite::Udp(udp) => {
+            crate::udp_db::record(connection, &udp, now)?;
+            // The node's own connection already delivers what it hears;
+            // storing this copy too would count that reception twice.
+            if udp.local {
+                return Ok(());
+            }
+            let (packet, receiver) = udp.reception();
+            apply_frame(
+                connection,
+                &pb::FromRadio {
+                    id: 0,
+                    payload_variant: Some(from_radio::PayloadVariant::Packet(packet)),
+                },
+                udp.diagnostics,
+                DbSource::Udp,
+                receiver.as_deref(),
+                None,
+                extra_channels,
+                now,
+            )
+        }
     }
 }
 
@@ -1454,6 +1499,13 @@ PRAGMA user_version = 12;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version < 26 {
         migrate_v26(connection)?;
+    }
+
+    // Version 27 adds what nodes transmit, heard over "Mesh via UDP".
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 27 {
+        connection.execute_batch(crate::udp_db::SCHEMA)?;
+        connection.execute_batch("PRAGMA user_version = 27;")?;
     }
     Ok(())
 }
@@ -2562,7 +2614,12 @@ fn insert_meshtastic_raw(
         }
     }
 
-    let gateway = receiver_num(receiver, packet);
+    let gateway = if source == DbSource::Udp && receiver.is_none() && packet.relay_node == 0 {
+        // Relayed by a node we could not identify.
+        0
+    } else {
+        receiver_num(receiver, packet)
+    };
     let frame = packet.encode_to_vec();
     let frame_len = frame.len() as i64;
     let payload_name =
@@ -5607,7 +5664,13 @@ fn packet_list(connection: &Connection, filter: &PacketFilter) -> Result<Vec<Pac
                           WHERE m.from_num = p.from_num AND m.packet_id = p.packet_id
                             AND m.packet_id > 0
                           LIMIT 1), ''),
-                p.ok_to_mqtt
+                p.ok_to_mqtt,
+                COALESCE((SELECT GROUP_CONCAT(DISTINCT
+                              CASE WHEN u.sender_num IS NULL THEN u.sender_ip
+                                   ELSE printf('!%08x', u.sender_num) END)
+                          FROM udp_transmissions u
+                          WHERE u.from_num = p.from_num AND u.packet_id = p.packet_id
+                            AND u.own = 0), '')
          FROM packets p
          LEFT JOIN nodes fn ON fn.num = p.from_num
          LEFT JOIN nodes tn ON tn.num = p.to_num
@@ -5669,6 +5732,7 @@ fn packet_list(connection: &Connection, filter: &PacketFilter) -> Result<Vec<Pac
                 gateway_count: row.get(20)?,
                 gateways: row.get(21)?,
                 ok_to_mqtt: ok_to_mqtt_label(row.get(23)?),
+                relayed_by: row.get(24)?,
             })
         },
     )?;
@@ -6787,7 +6851,7 @@ fn hardware_name(value: Option<i64>) -> String {
         .unwrap_or_else(|| "UNKNOWN".to_owned())
 }
 
-fn portnum_label(value: i64) -> String {
+pub(crate) fn portnum_label(value: i64) -> String {
     let Ok(value) = i32::try_from(value) else {
         return format!("UNKNOWN[{value}]");
     };
@@ -7231,6 +7295,9 @@ pub struct PacketListEntry {
     /// The sender's OK to MQTT flag: `yes`, `no`, `unset` (no bitfield) or
     /// null when the packet stayed encrypted.
     pub ok_to_mqtt: Option<&'static str>,
+    /// Nodes that relayed it, as announced over UDP (`!id`, or the IP address
+    /// of a sender not identified yet), comma separated.
+    pub relayed_by: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -7867,6 +7934,144 @@ mod tests {
         assert_eq!(raw.len(), 1);
         assert!(raw[0].decrypted);
         assert_eq!(db.query_stats().unwrap().totals.decrypted, 1);
+    }
+
+    /// "hi" from 0x11223344 on a default-key channel, relayed over UDP by a
+    /// node ending in 0xbb that heard it over LoRa.
+    fn udp_relay(sender_num: Option<u32>, local: bool) -> crate::udp_db::UdpPacket {
+        crate::udp_db::UdpPacket {
+            packet: pb::MeshPacket {
+                id: 0x0506_0708,
+                from: 0x1122_3344,
+                to: 0xFFFF_FFFF,
+                channel: 0x99,
+                hop_start: 5,
+                hop_limit: 4,
+                relay_node: 0xBB,
+                rx_rssi: -80,
+                rx_snr: 9.5,
+                transport_mechanism: pb::mesh_packet::TransportMechanism::TransportLora as i32,
+                payload_variant: Some(pb::mesh_packet::PayloadVariant::Encrypted(vec![
+                    0x4f, 0x19, 0xcd, 0xee, 0x8d, 0x6f,
+                ])),
+                ..Default::default()
+            },
+            diagnostics: None,
+            sender_ip: "192.0.2.2".to_owned(),
+            sender_num,
+            own: false,
+            local,
+            learned: false,
+        }
+    }
+
+    fn udp_database() -> Arc<Database> {
+        let channel = ExtraChannel::parse("*", "AQ==").expect("extra channel");
+        Database::open_with_channels(":memory:", vec![channel])
+            .expect("open in-memory db")
+            .0
+    }
+
+    #[test]
+    fn a_udp_relay_is_a_reception_of_the_node_that_sent_it() {
+        let db = udp_database();
+        let bravo = 0x2222_22BB;
+        db.apply(DbWrite::Udp(Box::new(udp_relay(Some(bravo), false))))
+            .unwrap();
+
+        assert_eq!(db.query_messages(None, 10).unwrap()[0].text, "hi");
+        let receptions = db.query_receptions(0x1122_3344, 0x0506_0708).unwrap();
+        assert_eq!(receptions.len(), 1);
+        assert_eq!(receptions[0].source, "udp");
+        assert_eq!(receptions[0].receiver, "!222222bb");
+        assert_eq!(receptions[0].rx_rssi, Some(-80));
+        // Not its own byte: who the relay heard is unknown.
+        assert_eq!(receptions[0].relay_node, 0);
+        assert!(db.query_direct_nodes("!222222bb", 10).unwrap().is_empty());
+
+        let packets = db.query_packets(&PacketFilter::default()).unwrap();
+        assert_eq!(packets[0].relayed_by, "!222222bb");
+        let udp = db.query_udp(10).unwrap();
+        assert_eq!(udp.transmissions[0].relay_node, 0xBB);
+        assert_eq!(udp.transmissions[0].portnum_name, packets[0].portnum_name);
+        assert_eq!((udp.senders[0].relayed, udp.senders[0].own), (1, 0));
+    }
+
+    #[test]
+    fn a_udp_relay_by_a_connected_node_adds_no_second_reception() {
+        let db = udp_database();
+        let udp = udp_relay(Some(0x2222_22BB), true);
+        // The same reception, as the node's own connection reports it.
+        let heard = pb::MeshPacket {
+            hop_limit: 5,
+            relay_node: 0x44,
+            ..udp.packet.clone()
+        };
+        db.apply(write_reception(
+            pb::FromRadio {
+                id: 0,
+                payload_variant: Some(from_radio::PayloadVariant::Packet(heard)),
+            },
+            None,
+            DbSource::Physical,
+            "!222222bb",
+        ))
+        .unwrap();
+        db.apply(DbWrite::Udp(Box::new(udp))).unwrap();
+
+        let packets = db.query_packets(&PacketFilter::default()).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].reception_count, 1);
+        assert_eq!(packets[0].source, "physical");
+        assert_eq!(packets[0].relayed_by, "!222222bb");
+        assert_eq!(db.query_raw_frames(Some(3), 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_unidentified_udp_sender_is_named_once_known() {
+        let db = udp_database();
+        db.apply(DbWrite::Udp(Box::new(udp_relay(None, false))))
+            .unwrap();
+        // The packet is kept, but nobody is credited with hearing it.
+        assert!(db
+            .query_receptions(0x1122_3344, 0x0506_0708)
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.query_raw_frames(Some(3), 10).unwrap()[0].gateway, 0);
+        let filter = PacketFilter {
+            limit: 10,
+            ..PacketFilter::default()
+        };
+        let relayed_by = || {
+            let packets = db.query_packets(&filter).unwrap();
+            let relay = packets.iter().find(|p| p.from_num == 0x1122_3344).unwrap();
+            relay.relayed_by.clone()
+        };
+        assert_eq!(relayed_by(), "192.0.2.2");
+
+        let mut own = udp_relay(Some(0x2222_22BB), false);
+        own.packet.from = 0x2222_22BB;
+        own.packet.id = 9;
+        own.packet.hop_limit = 5;
+        own.packet.transport_mechanism = 0;
+        own.own = true;
+        own.learned = true;
+        db.apply(DbWrite::Udp(Box::new(own))).unwrap();
+        assert_eq!(relayed_by(), "!222222bb");
+        // Its own packet is listed, but it neither received nor relayed it.
+        let packets = db.query_packets(&filter).unwrap();
+        let own = packets.iter().find(|p| p.packet_id == 9).unwrap();
+        assert_eq!((own.reception_count, own.relayed_by.as_str()), (0, ""));
+        let udp = db.query_udp(10).unwrap();
+        assert_eq!(udp.senders.len(), 1);
+        assert_eq!((udp.senders[0].relayed, udp.senders[0].own), (1, 1));
+        // Remembered across restarts.
+        assert_eq!(
+            db.known_udp_senders().unwrap(),
+            [("192.0.2.2".to_owned(), 0x2222_22BB)]
+        );
+        // No RSSI for what was not heard over the air.
+        assert_eq!(udp.transmissions[0].rx_rssi, None);
     }
 
     #[test]
@@ -10396,7 +10601,7 @@ PRAGMA user_version = 1;
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 26);
+        assert_eq!(version, 27);
         let packets: i64 = connection
             .query_row("SELECT COUNT(*) FROM packets", [], |row| row.get(0))
             .unwrap();

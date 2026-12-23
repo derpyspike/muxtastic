@@ -17,6 +17,8 @@ pub enum ConfigError {
     DuplicateNodeName(String),
     #[error("duplicate server.port: {0}")]
     DuplicateServerPort(u16),
+    #[error("web.udp.group {0} is not a multicast address")]
+    UdpGroupNotMulticast(std::net::Ipv4Addr),
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -78,6 +80,9 @@ impl Config {
             if !ports.insert(instance.server.port) {
                 return Err(ConfigError::DuplicateServerPort(instance.server.port));
             }
+        }
+        if !self.web.udp.group.is_multicast() {
+            return Err(ConfigError::UdpGroupNotMulticast(self.web.udp.group));
         }
         Ok(())
     }
@@ -272,6 +277,8 @@ pub struct WebConfig {
     pub retention_days: u64,
     /// Optional read-only MQTT source: `--web-only`, or alongside physical nodes.
     pub mqtt: WebMqttConfig,
+    /// Optional listen-only "Mesh via UDP" source.
+    pub udp: WebUdpConfig,
     /// Extra channel names/keys tried against opaque packets.
     pub extra_channels: Vec<ExtraChannelConfig>,
     /// Append all 255 non-zero one-byte PSKs to the extra channel list.
@@ -298,6 +305,7 @@ impl Default for WebConfig {
             storage: WebStorage::Sqlite,
             retention_days: 7,
             mqtt: WebMqttConfig::default(),
+            udp: WebUdpConfig::default(),
             extra_channels: Vec::new(),
             try_all_one_byte_keys: false,
             meshcore_channels: Vec::new(),
@@ -380,6 +388,30 @@ impl Default for WebMqttConfig {
                 "adsb/#".into(),
             ],
             keepalive: 60,
+        }
+    }
+}
+
+/// Meshtastic "Mesh via UDP": nodes with the setting on multicast every packet
+/// they transmit. Muxtastic only listens.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebUdpConfig {
+    pub enabled: bool,
+    pub group: std::net::Ipv4Addr,
+    pub port: u16,
+    /// Address of the local interface to join the group on. Unset: the
+    /// system picks one from its routing table.
+    pub interface: Option<std::net::Ipv4Addr>,
+}
+
+impl Default for WebUdpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            group: std::net::Ipv4Addr::new(239, 0, 0, 69),
+            port: 4403,
+            interface: None,
         }
     }
 }
@@ -823,5 +855,19 @@ adsb_raw_uplink = true
             toml::from_str("[adsb]\nreference_latitude = 140.0\nreference_longitude = 1.0\n")
                 .unwrap();
         assert_eq!(config.adsb.reference(), None);
+    }
+
+    #[test]
+    fn web_udp_defaults_to_the_firmware_group_and_wants_multicast() {
+        let mut config = Config::default();
+        assert!(!config.web.udp.enabled);
+        assert_eq!(config.web.udp.group.to_string(), "239.0.0.69");
+        assert_eq!(config.web.udp.port, 4403);
+        config.validate().unwrap();
+        config.web.udp.group = "192.0.2.1".parse().unwrap();
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::UdpGroupNotMulticast(_))
+        ));
     }
 }

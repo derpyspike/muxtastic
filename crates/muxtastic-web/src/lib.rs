@@ -12,6 +12,8 @@ pub mod nexus_db;
 pub mod server;
 mod swr;
 pub mod telemetry_db;
+pub mod udp_db;
+pub mod udp_source;
 mod util;
 
 pub use db::{
@@ -29,3 +31,4 @@ pub use mqtt_source::{run as run_mqtt_source, GatewayFilter};
 pub use server::{
     serve, ClientStatus, NodeStatus, SourceGateway, SourceStatus, StatusFn, StatusSnapshot,
 };
+pub use udp_source::{run as run_udp_source, LocalNode, LocalNodes, UdpStatus};

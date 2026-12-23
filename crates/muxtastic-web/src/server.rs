@@ -272,6 +272,7 @@ fn router(state: WebState) -> Router {
         .route("/api/telemetry/series", get(api_telemetry_series))
         .route("/api/nexus/overview", get(api_nexus_overview))
         .route("/api/nexus/series", get(api_nexus_series))
+        .route("/api/udp", get(api_udp))
         .layer(axum::middleware::from_fn(json_etag))
         .with_state(state)
 }
@@ -893,6 +894,20 @@ async fn api_reception_matrix(
     })
     .await?;
     Ok(Json(matrix))
+}
+
+#[derive(Deserialize)]
+struct UdpQuery {
+    limit: Option<usize>,
+}
+
+async fn api_udp(
+    State(state): State<WebState>,
+    Query(query): Query<UdpQuery>,
+) -> Result<Json<crate::udp_db::UdpOverview>, ApiError> {
+    let limit = query.limit.unwrap_or(200);
+    let overview = blocking(state.db.clone(), move |db| db.query_udp(limit)).await?;
+    Ok(Json(overview))
 }
 
 async fn api_receptions(
